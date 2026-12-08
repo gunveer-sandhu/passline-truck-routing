@@ -20,4 +20,4 @@ COPY --from=frontend /app/frontend/dist/ /app/frontend/dist/
 
 USER 10001:10001
 EXPOSE 8080
-CMD ["gunicorn", "config.wsgi:application", "--workers", "1", "--threads", "4", "--timeout", "60", "--access-logfile", "-"]
+CMD ["gunicorn", "config.wsgi:application", "--workers", "1", "--threads", "4", "--timeout", "60", "--no-control-socket", "--access-logfile", "-"]
