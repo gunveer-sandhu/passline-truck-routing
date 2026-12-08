@@ -5,7 +5,7 @@ from django.core.exceptions import RequestDataTooBig
 from django.http import FileResponse, HttpResponse, JsonResponse
 from django.views.decorators.http import require_GET, require_POST, require_safe
 
-from .demo import build_demo
+from .demo import DEPARTURE_OFFSETS, SCENARIOS, build_demo
 from .domain import MAX_ROUTE_MI, MI_TO_M, PlanError, geodesic, place, trip_departure, trip_preferences
 from .planning import build_plan
 from .providers import search_places, truck_routes
@@ -45,13 +45,17 @@ def places(request):
 
 @require_GET
 def demo(request):
+    scenario = request.GET.get("scenario", "washington")
     try:
         weight = float(request.GET.get("weightLb", "42000"))
         spacing = int(request.GET.get("spacingMi", "25"))
+        departure_offset_hours = int(request.GET.get("departureOffsetHours", "0"))
+        if scenario not in SCENARIOS or departure_offset_hours not in DEPARTURE_OFFSETS:
+            raise ValueError()
     except ValueError:
-        return error_response(PlanError("invalid_demo_parameters", "Enter valid demo load and spacing values."))
+        return error_response(PlanError("invalid_demo_parameters", "Choose valid sample settings."))
     try:
-        return JsonResponse(build_demo(*trip_preferences(weight, spacing)))
+        return JsonResponse(build_demo(*trip_preferences(weight, spacing), departure_offset_hours, scenario))
     except PlanError as exc:
         return error_response(exc)
 

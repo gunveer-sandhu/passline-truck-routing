@@ -1,34 +1,13 @@
 from collections import Counter
 from datetime import timedelta
 from itertools import groupby, pairwise
-from math import cos, hypot, radians
 
-from .domain import LEVELS, classify, disturbance, iso
+from .domain import LEVELS, classify, iso
+from .forecast_grid import corridor
 from .providers import live_weather
 
 MILE_KEYS = ("lowMi", "moderateMi", "highMi", "severeMi", "noTravelMi", "unknownMi")
 RANK_KEYS = ("severeMi", "highMi", "averageRisk", "duration")
-
-
-def corridor(roads):
-    # A few cross-road samples show incoming weather away from the roadway.
-    grid = {}
-    for road in roads:
-        spacing = max(14, round(road.miles[-1] / 18))
-        for sample in road.checkpoints(spacing):
-            lon, lat = sample.point
-            before = road.at(sample.miles - 2).point
-            after = road.at(sample.miles + 2).point
-            x_scale = max(.1, cos(radians(lat))) * 69.093
-            dx = ((after[0] - before[0] + 180) % 360 - 180) * x_scale
-            dy = (after[1] - before[1]) * 69.093
-            norm = hypot(dx, dy) or 1
-            for offset in (0, -9, 9):
-                x = (lon - offset * dy / norm / x_scale + 180) % 360 - 180
-                y = lat + offset * dx / norm / 69.093
-                cell = (round(x * x_scale / 7), round(y * 69.093 / 7))
-                grid.setdefault(cell, (round(x, 4), round(y, 4)))
-    return list(grid.values())
 
 
 def risk_extents(checkpoints, total):
@@ -45,25 +24,36 @@ def analyse_route(road, samples, route_index, departure, weight, lookup, landmar
     for i, (sample, (start, end)) in enumerate(zip(samples, risk_extents(samples, total))):
         eta = departure + timedelta(seconds=sample.seconds)
         weather = lookup(sample.point, eta)
-        risk, reason = classify(weather, weight)
+        risk, reason, rule = classify(weather, weight)
+        checkpoint_id = f"{route_id}-checkpoint-{i}"
         miles_per_risk[risk] += end - start
-        extents.append((risk, start, end))
+        extents.append((risk, start, end, checkpoint_id))
         lon, lat = (round(coord, 5) for coord in sample.point)
         checkpoints.append({
-            "id": f"{route_id}-checkpoint-{i}",
+            "id": checkpoint_id,
             "lat": lat,
             "lon": lon,
             "distanceMi": round(sample.miles, 3),
+            "startMi": round(start, 3),
+            "endMi": round(end, 3),
             "eta": iso(eta),
             "risk": LEVELS[risk],
             "reason": reason,
+            **({"rule": rule} if rule else {}),
             "weather": weather.json() if weather else None,
             **landmark(sample.point, i, len(samples)),
         })
     segments = []
     for risk, entries in groupby(extents, key=lambda extent: extent[0]):
         group = list(entries)
-        segments.append({"risk": LEVELS[risk], "geometry": road.section(group[0][1], group[-1][2])})
+        start, end = group[0][1], group[-1][2]
+        segments.append({
+            "risk": LEVELS[risk],
+            "geometry": road.section(start, end),
+            "startMi": round(start, 3),
+            "endMi": round(end, 3),
+            "checkpointIds": [entry[3] for entry in group],
+        })
     known = total - miles_per_risk[-1]
     average = sum(i * miles for i, miles in enumerate(miles_per_risk[:-1])) / known if known > 1e-9 else None
     known_risks = [i for i, miles in enumerate(miles_per_risk[:-1]) if miles > 0]
@@ -98,28 +88,34 @@ def analyse_route(road, samples, route_index, departure, weight, lookup, landmar
     return route, rank if available else None
 
 
-def frames(points, departure, lookup, weight):
+def frames(points, start, lookup):
     result = []
     for hour in range(49):
-        moment = departure + timedelta(hours=hour)
-        weather_points = []
-        for lon, lat in points:
-            intensity = disturbance(lookup((lon, lat), moment), weight)
-            if intensity is not None:
-                weather_points.append((lon, lat, intensity))
-        result.append({"hour": hour, "time": iso(moment), "points": weather_points})
+        moment = start + timedelta(hours=hour)
+        values = []
+        for point in points:
+            weather = lookup(point, moment)
+            values.append(None if weather is None else (
+                round(weather.wind, 2) if weather.wind is not None else None,
+                round(weather.rain, 3) if weather.rain is not None else None,
+                round(weather.snow, 3) if weather.snow is not None else None,
+            ))
+        result.append({"hour": hour, "time": iso(moment), "values": values})
     return result
 
 
-def build_plan(roads, origin, destination, departure, weight, spacing, *, mode, lookup=None, landmark=None):
+def build_plan(roads, origin, destination, departure, weight, spacing, *,
+               mode, lookup=None, landmark=None, forecast_start=None):
+    forecast_start = forecast_start or departure
     samples = [road.checkpoints(spacing) for road in roads]
-    heat = corridor(roads)
+    grid = corridor(roads)
     if lookup is None:
-        through = max(48, max(road.seconds[-1] for road in roads) / 3600)
+        arrival = departure + timedelta(seconds=max(road.seconds[-1] for road in roads))
+        last_forecast = forecast_start + timedelta(hours=48)
         lookup = live_weather(
-            [sample.point for series in samples for sample in series] + heat,
-            departure,
-            departure + timedelta(hours=through + 1),
+            [sample.point for series in samples for sample in series] + list(grid.points),
+            min(departure, forecast_start),
+            max(arrival, last_forecast) + timedelta(hours=1),
         )
     if landmark is None:
         def landmark(_point, index, count):
@@ -146,10 +142,10 @@ def build_plan(roads, origin, destination, departure, weight, spacing, *, mode, 
     if len(routes) < 3:
         warnings.append(f"The routing provider found {len(routes)} distinct truck route{'s' if len(routes) > 1 else ''} "
                         "within the trip limits.")
-    heat_frames = frames(heat, departure, lookup, weight)
-    if ranked and any(checkpoint["weather"] is None for route in routes for checkpoint in route["checkpoints"]):
+    heat_frames = frames(grid.points, forecast_start, lookup)
+    if ranked and any(checkpoint["risk"] == "unknown" for route in routes for checkpoint in route["checkpoints"]):
         warnings.append("Forecast gaps make affected routes ineligible for recommendation.")
-    if any(len(frame["points"]) < len(heat) for frame in heat_frames):
+    if any(value is None or None in value for frame in heat_frames for value in frame["values"]):
         warnings.append("The corridor heatmap has forecast gaps.")
     return {
         "mode": mode,
@@ -161,6 +157,6 @@ def build_plan(roads, origin, destination, departure, weight, spacing, *, mode, 
         "recommendedRouteId": recommendation_id,
         "recommendationCriterion": criterion,
         "routes": routes,
-        "forecast": {"start": iso(departure), "frames": heat_frames},
+        "forecast": {"start": iso(forecast_start), "grid": grid.json(), "frames": heat_frames},
         "warnings": warnings,
     }

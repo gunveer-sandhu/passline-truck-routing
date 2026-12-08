@@ -1,6 +1,7 @@
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from math import asin, cos, isfinite, radians, sin, sqrt
+from typing import NamedTuple
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 Point = tuple[float, float]  # Longitude, latitude.
@@ -20,52 +21,85 @@ class PlanError(Exception):
 
 @dataclass(frozen=True)
 class Weather:
-    wind: float
-    rain: float
-    snow: float
+    wind: float | None
+    rain: float | None
+    snow: float | None
 
     def json(self):
         return {
-            "windMph": round(self.wind, 2),
-            "rainInHr": round(self.rain, 3),
-            "snowInHr": round(self.snow, 3),
+            key: float(visible_reading(value, digits, band)) if value is not None else None
+            for key, value, digits, band in (
+                ("windMph", self.wind, 1, wind_band),
+                ("rainInHr", self.rain, 3, rain_band),
+                ("snowInHr", self.snow, 3, snow_band),
+            )
         }
+
+
+def wind_band(wind):
+    return sum(wind >= threshold for threshold in (25, 35, 45, 55))
+
+
+def rain_band(rain):
+    return sum(rain >= threshold for threshold in (.10, .25, .50)) + (rain > 1)
+
+
+def snow_band(snow):
+    return sum(snow >= threshold for threshold in (.5, 1, 2)) + (snow > 3)
+
+
+def visible_reading(value, digits, band):
+    # Keep rounded readings on the same side of the boundary as the rule input.
+    level = band(value)
+    for precision in range(digits, 8):
+        display = f"{value:.{precision}f}"
+        if band(float(display)) == level:
+            return display
+    return str(value)
+
+
+class Assessment(NamedTuple):
+    level: int
+    reason: str
+    rule: str | None = None
 
 
 def classify(weather, weight):
     if weather is None:
-        return 5, "Forecast unavailable at this checkpoint ETA."
-    wind, rain, snow = weather.wind, weather.rain, weather.snow
-    # Interior rain/snow thresholds start the higher tier. The top printed
-    # thresholds are inclusive Severe because the brief uses strict > for No Travel.
-    wind_risk = sum(wind >= threshold for threshold in (25, 35, 45, 55))
-    rain_risk = sum(rain >= threshold for threshold in (.10, .25, .50)) + (rain > 1)
-    snow_risk = sum(snow >= threshold for threshold in (.5, 1, 2)) + (snow > 3)
-    wind_reason = f"{wind:.1f} mph wind"
-    if wind_risk == 3 and weight > 30_000:
-        wind_risk = 4
-        wind_reason += " with a load above 30,000 lb"
-    elif wind_risk == 2 and weight > 40_000:
-        wind_risk = 3
-        wind_reason += " with a load above 40,000 lb"
-    drivers = (
-        (wind_risk, wind_reason),
-        (rain_risk, f"{rain:.3f} in/hr rain"),
-        (snow_risk, f"{snow:.3f} in/hr snow"),
+        return Assessment(5, "Forecast unavailable at this checkpoint ETA.")
+    measurements = (
+        ("wind", weather.wind, 1, wind_band, "mph sustained wind",
+         ("", "25–<35 mph wind", "35–<45 mph wind", "45–<55 mph wind", "≥55 mph wind at any payload")),
+        ("rain", weather.rain, 3, rain_band, "in/h rain",
+         ("", "0.10–<0.25 in/h rain", "0.25–<0.50 in/h rain", "0.50–1.00 in/h rain", ">1.00 in/h rain")),
+        ("snow", weather.snow, 3, snow_band, "in/h snow",
+         ("", "0.5–<1.0 in/h snow", "1.0–<2.0 in/h snow", "2.0–3.0 in/h snow", ">3.0 in/h snow")),
     )
-    risk = max(level for level, _ in drivers)
-    if not risk:
-        return 0, "Wind, rain and snow are below elevated-risk thresholds."
-    return risk, " and ".join(reason for level, reason in drivers if level == risk) + "."
+    drivers, missing = [], []
+    for name, value, digits, band, unit, rules in measurements:
+        if value is None:
+            missing.append(name)
+            continue
+        level = band(value)
+        reading, rule = f"{visible_reading(value, digits, band)} {unit}", rules[level]
+        if name == "wind" and level == 3 and weight > 30_000:
+            level, rule = 4, "45–<55 mph wind with payload above 30,000 lb"
+        elif name == "wind" and level == 2 and weight > 40_000:
+            level, rule = 3, "35–<45 mph wind with payload above 40,000 lb"
+        drivers.append(Assessment(level, reading, rule))
 
-
-def disturbance(weather, weight):
-    risk, _ = classify(weather, weight)
-    if risk == 5:
-        return None
-    if risk == 0:
-        return round(.23 * max(weather.wind / 25, weather.rain / .10, weather.snow / .5), 3)
-    return (0, .42, .61, .81, 1)[risk]
+    level = max((driver.level for driver in drivers), default=0)
+    coverage = f" Forecast missing for {', '.join(missing)}." if missing else ""
+    if missing and level < 4:
+        return Assessment(5, "Incomplete forecast at this checkpoint ETA." + coverage)
+    if not level:
+        return Assessment(0, "Wind, rain and snow are below elevated-risk thresholds.")
+    decisive = [driver for driver in drivers if driver.level == level]
+    return Assessment(
+        level,
+        " and ".join(driver.reason for driver in decisive) + "." + coverage,
+        " or ".join(driver.rule for driver in decisive),
+    )
 
 
 def geodesic(a: Point, b: Point) -> float:

@@ -5,7 +5,7 @@ from math import exp, sin
 from pathlib import Path
 from zoneinfo import ZoneInfo
 
-from .domain import Weather, geodesic
+from .domain import MI_TO_M, Weather, geodesic
 from .geometry import Road
 from .planning import build_plan
 
@@ -13,6 +13,9 @@ ORIGIN = {"id": "5809844", "label": "Seattle, WA", "lat": 47.60621, "lon": -122.
           "timezone": "America/Los_Angeles"}
 DESTINATION = {"id": "5811696", "label": "Spokane, WA", "lat": 47.65878, "lon": -117.42605,
                "timezone": "America/Los_Angeles"}
+FORECAST_EPOCH = datetime(2026, 1, 22, 8, tzinfo=ZoneInfo(ORIGIN["timezone"])).astimezone(timezone.utc)
+SCENARIOS = ("washington", "no-safe-route")
+DEPARTURE_OFFSETS = (0, 12)
 LANDMARKS = {
     "Snoqualmie Pass": (-121.413, 47.424),
     "Cle Elum": (-120.938, 47.195),
@@ -66,15 +69,27 @@ def landmark(point, index, count):
     return {"label": name} if distance < 8500 else {}
 
 
-def build_demo(weight, spacing):
-    local = datetime.now(ZoneInfo(ORIGIN["timezone"]))
-    departure = (local + timedelta(days=1)).replace(hour=8, minute=0, second=0, microsecond=0)
-    departure = departure.astimezone(timezone.utc)
+def blocked_weather(point, hours):
+    # Sample three distinct stretches after the corridors have separated.
+    if geodesic(point, (-118.785, 47.086)) < 15 * MI_TO_M:
+        return Weather(55.8, None, 0)
+    if geodesic(point, (-118.711, 46.813)) < 15 * MI_TO_M:
+        return Weather(17, 1.07, 0)
+    if geodesic(point, (-120.738, 47.754)) < 17 * MI_TO_M:
+        return Weather(17, None, None)
+    return Weather(17 + 3 * sin(hours / 8), .02, .03)
+
+
+def build_demo(weight, spacing, departure_offset_hours=0, scenario="washington"):
+    departure = FORECAST_EPOCH + timedelta(hours=departure_offset_hours)
+    weather_at = blocked_weather if scenario == "no-safe-route" else simulated_weather
 
     def lookup(point, eta):
-        return simulated_weather(point, (eta - departure).total_seconds() / 3600)
+        return weather_at(point, (eta - FORECAST_EPOCH).total_seconds() / 3600)
 
-    return build_plan(
+    plan = build_plan(
         captured_roads(), ORIGIN, DESTINATION, departure, weight, spacing,
-        mode="demo", lookup=lookup, landmark=landmark,
+        mode="demo", lookup=lookup, landmark=landmark, forecast_start=FORECAST_EPOCH,
     )
+    plan["sample"] = {"scenario": scenario, "departureOffsetHours": departure_offset_hours}
+    return plan

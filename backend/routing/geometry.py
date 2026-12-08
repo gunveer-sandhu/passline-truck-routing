@@ -1,7 +1,8 @@
 from bisect import bisect_left, bisect_right
+from collections import defaultdict
 from dataclasses import dataclass
 from itertools import accumulate, pairwise
-from math import cos, radians
+from math import ceil, cos, floor, radians
 
 from .domain import MI_TO_M, Point, geodesic
 
@@ -104,30 +105,52 @@ def retained_vertices(points, tolerance):
 
 
 def covers_same_corridor(candidate, existing):
-    shorter_distance_m = min(candidate.miles[-1], existing.miles[-1]) * MI_TO_M
-    tolerance_m = min(2000, max(160, shorter_distance_m * .02))
-    # About 60 points per route keeps matching cheap on long itineraries.
-    def trace(road):
-        return [road.at(road.miles[-1] * i / 60).point for i in range(61)]
+    reference_lon, start_lat = existing.points[0]
+    x_scale = 111_195 * cos(radians((start_lat + existing.points[-1][1]) / 2))
+    tolerance, cell_size = 650, 5000
+    shortest = min(candidate.miles[-1], existing.miles[-1])
+    sample_interval = max(.2, min(1, shortest / 25))
+    continuous_limit = max(.6, min(3, shortest * .10))
+    aggregate_limit = 2 * continuous_limit
 
-    refs = trace(existing)
-    footprint = trace(candidate)
-    # Resampling common geometry on a detour shifts positions. Compare to short
-    # lines between the existing route's samples, rather than the samples alone.
-    for a, b in ((footprint, refs), (refs, footprint)):
-        nearby = sum(any(segment_distance(point, start, end) <= tolerance_m
-                         for start, end in pairwise(b)) for point in a)
-        if nearby < 56:
-            return False
-    return True
+    def project(point):
+        longitude, latitude = point
+        return ((longitude - reference_lon + 180) % 360 - 180) * x_scale, (latitude - start_lat) * 111_195
+
+    def matches(first, second):
+        buckets = defaultdict(list)
+        length = second.miles[-1]
+        steps = ceil(length / sample_interval)
+        trace = (project(second.at(length * i / steps).point) for i in range(steps + 1))
+        for a, b in pairwise(trace):
+            left, right = sorted((a[0], b[0]))
+            bottom, top = sorted((a[1], b[1]))
+            for x in range(floor((left - tolerance) / cell_size), floor((right + tolerance) / cell_size) + 1):
+                for y in range(floor((bottom - tolerance) / cell_size), floor((top + tolerance) / cell_size) + 1):
+                    buckets[x, y].append((a, b))
+
+        steps = ceil(first.miles[-1] / sample_interval)
+        width = first.miles[-1] / steps
+        consecutive, total = 0, 0
+        for i in range(steps):
+            point = project(first.at((i + .5) * width).point)
+            neighbors = buckets.get((floor(point[0] / cell_size), floor(point[1] / cell_size)), ())
+            if any(segment_distance_sq(point, a, b) <= tolerance ** 2 for a, b in neighbors):
+                consecutive = 0
+                continue
+            consecutive += width
+            total += width
+            # A short, continuous bypass can matter even if most of both routes coincide.
+            if consecutive >= continuous_limit or total >= aggregate_limit:
+                return False
+        return True
+
+    return matches(candidate, existing) and matches(existing, candidate)
 
 
-def segment_distance(point, start, end):
-    # Local projection for comparison within the two-kilometer corridor tolerance.
-    x_scale = 111_195 * cos(radians(point[1]))
-    ax, ay = (start[0] - point[0]) * x_scale, (start[1] - point[1]) * 111_195
-    bx, by = (end[0] - point[0]) * x_scale, (end[1] - point[1]) * 111_195
-    dx, dy = bx - ax, by - ay
+def segment_distance_sq(point, start, end):
+    ax, ay = start[0] - point[0], start[1] - point[1]
+    dx, dy = end[0] - start[0], end[1] - start[1]
     length_sq = dx * dx + dy * dy
     t = min(1, max(0, -(ax * dx + ay * dy) / length_sq)) if length_sq else 0
-    return ((ax + t * dx) ** 2 + (ay + t * dy) ** 2) ** .5
+    return (ax + t * dx) ** 2 + (ay + t * dy) ** 2

@@ -1,5 +1,5 @@
 export type Risk = 'low' | 'moderate' | 'high' | 'severe' | 'no_travel' | 'unknown'
-export type Weather = { windMph: number; rainInHr: number; snowInHr: number }
+export type Weather = { windMph: number | null; rainInHr: number | null; snowInHr: number | null }
 export type Place = { id?: string; label: string; lat: number; lon: number; timezone?: string }
 export type Spacing = 10 | 25 | 50
 
@@ -8,11 +8,22 @@ export type Checkpoint = {
   lat: number
   lon: number
   distanceMi: number
+  startMi: number
+  endMi: number
   eta: string
   risk: Risk
   reason: string
   weather: Weather | null
   label?: string
+  rule?: string
+}
+
+export type Segment = {
+  risk: Risk
+  geometry: [number, number][]
+  startMi: number
+  endMi: number
+  checkpointIds: string[]
 }
 
 export type Route = {
@@ -23,7 +34,7 @@ export type Route = {
   arrival: string
   geometry: [number, number][]
   checkpoints: Checkpoint[]
-  segments: { risk: Risk; geometry: [number, number][] }[]
+  segments: Segment[]
   summary: {
     lowMi: number
     moderateMi: number
@@ -44,11 +55,23 @@ export type PlanRequest = {
   spacingMi: Spacing
 }
 
+export type ForecastLayer = 'wind' | 'rain' | 'snow'
+export type ForecastReading = [number | null, number | null, number | null] | null
+export type ForecastGrid = {
+  bounds: [west: number, south: number, east: number, north: number]
+  columns: number
+  rows: number
+  active: number[]
+}
+export type ForecastFrame = { hour: number; time: string; values: ForecastReading[] }
+export type Sample = { scenario: 'washington' | 'no-safe-route'; departureOffsetHours: 0 | 12 }
+
 export type Plan = PlanRequest & {
   mode: 'live' | 'demo'
   recommendedRouteId: string | null
   recommendationCriterion?: 'only' | 'severeMi' | 'highMi' | 'averageRisk' | 'duration' | 'tie' | null
   routes: Route[]
-  forecast: { start: string; frames: { hour: number; time: string; points: [number, number, number][] }[] }
+  forecast: { start: string; grid: ForecastGrid; frames: ForecastFrame[] }
+  sample?: Sample
   warnings: string[]
 }

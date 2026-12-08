@@ -1,14 +1,17 @@
 import { Crosshair, MapPin, Minus, Plus } from 'lucide-react';
 import maplibre, {
+  type CanvasSource,
   type ExpressionSpecification,
   type GeoJSONSource,
   type Map as MapView,
+  type Point as PixelPoint,
   type StyleSpecification,
 } from 'maplibre-gl';
 import type { Feature, FeatureCollection, LineString, Point } from 'geojson';
 import { useEffect, useMemo, useRef, useState } from 'react';
-import { formatTime, RISK_LABELS } from './planner';
-import type { Checkpoint, Plan, Risk } from './types';
+import { createForecastTexture } from './forecast-texture';
+import { formatTime, RISK_LABELS, routeLetter } from './planner';
+import type { Checkpoint, ForecastLayer, Plan, Risk, Route } from './types';
 import 'maplibre-gl/dist/maplibre-gl.css';
 import './route-map.css';
 
@@ -17,10 +20,14 @@ type RouteMapProps = {
   selectedRouteId: string | null;
   selectedCheckpointId: string | null;
   forecastHour: number;
+  forecastLayer: ForecastLayer;
   showHeatmap: boolean;
   onSelectRoute: (id: string) => void;
   onSelectCheckpoint: (routeId: string, id: string) => void;
+  onClearCheckpoint?: () => void;
 };
+
+type Coordinate = [number, number];
 
 const RISK_COLORS: Record<Risk, string> = {
   low: '#177d6d',
@@ -59,27 +66,13 @@ const RASTER_FALLBACK: StyleSpecification = {
 const LINE_LAYOUT = { 'line-cap': 'round', 'line-join': 'round' } as const;
 const CHECKPOINT_LAYERS = ['checkpoint-selected-dot', 'checkpoint-other-dot'];
 const ROUTE_LAYERS = ['route-selected-hit', 'route-other-hit'];
+const FORECAST_SOURCE = 'corridor-forecast';
+const FORECAST_RASTER = 'corridor-heatmap';
 
 function addLayers(map: MapView) {
-  for (const id of ['route-lines', 'route-checkpoints', 'corridor-forecast']) {
+  for (const id of ['route-lines', 'route-checkpoints']) {
     map.addSource(id, { type: 'geojson', data: EMPTY });
   }
-
-  map.addLayer({
-    id: 'corridor-heatmap', type: 'heatmap', source: 'corridor-forecast',
-    layout: { visibility: 'none' },
-    paint: {
-      'heatmap-weight': ['interpolate', ['linear'], ['get', 'weight'], 0, 0, 0.3, 0.1, 1, 1],
-      'heatmap-intensity': ['interpolate', ['linear'], ['zoom'], 3, 0.82, 7, 1.1, 12, 1.35],
-      'heatmap-radius': ['interpolate', ['exponential', 1.35], ['zoom'], 3, 23, 6, 48, 8, 70, 12, 110],
-      'heatmap-opacity': 0.72,
-      'heatmap-color': [
-        'interpolate', ['linear'], ['heatmap-density'],
-        0, 'rgba(164, 209, 244, 0)', 0.14, 'rgba(164, 209, 244, 0.45)',
-        0.33, '#a4d1f4', 0.55, '#799dea', 0.77, '#7371d7', 1, '#633084',
-      ],
-    },
-  }, map.getStyle().layers.find((layer) => layer.type === 'symbol')?.id);
 
   for (const selected of [false, true]) {
     const id = selected ? 'route-selected' : 'route-other';
@@ -101,6 +94,12 @@ function addLayers(map: MapView) {
       },
     });
   }
+
+  map.addLayer({
+    id: 'route-focus-case', type: 'line', source: 'route-lines', layout: LINE_LAYOUT,
+    filter: ['==', ['get', 'segmentIndex'], -1],
+    paint: { 'line-color': '#233b35', 'line-width': 13, 'line-opacity': 0.9 },
+  }, 'route-selected-case');
 
   for (const selected of [false, true]) {
     map.addLayer({
@@ -132,23 +131,28 @@ function addLayers(map: MapView) {
   });
 }
 
+function nearLongitude([longitude, latitude]: Coordinate, reference: number): Coordinate {
+  return [longitude + 360 * Math.round((reference - longitude) / 360), latitude];
+}
+
 function setRouteData(map: MapView, plan: Plan | null) {
   const lines: Feature<LineString>[] = [];
   const checkpoints: Feature<Point>[] = [];
   for (const route of plan?.routes ?? []) {
+    const reference = plan?.origin.lon ?? INITIAL_CENTER[0];
     const segments = route.segments.length ? route.segments : [{ risk: 'unknown', geometry: route.geometry }];
-    for (const segment of segments) {
+    for (const [segmentIndex, segment] of segments.entries()) {
       if (segment.geometry.length < 2) continue;
       lines.push({
-        type: 'Feature', properties: { routeId: route.id, risk: segment.risk },
-        geometry: { type: 'LineString', coordinates: segment.geometry },
+        type: 'Feature', properties: { routeId: route.id, risk: segment.risk, segmentIndex },
+        geometry: { type: 'LineString', coordinates: segment.geometry.map((point) => nearLongitude(point, reference)) },
       });
     }
     for (const checkpoint of route.checkpoints) {
       checkpoints.push({
         type: 'Feature',
         properties: { routeId: route.id, checkpointId: checkpoint.id, risk: checkpoint.risk },
-        geometry: { type: 'Point', coordinates: [checkpoint.lon, checkpoint.lat] },
+        geometry: { type: 'Point', coordinates: nearLongitude([checkpoint.lon, checkpoint.lat], reference) },
       });
     }
   }
@@ -158,8 +162,9 @@ function setRouteData(map: MapView, plan: Plan | null) {
 
 function fitTrip(map: MapView, plan: Plan | null, duration = 0) {
   const bounds = new maplibre.LngLatBounds();
+  const reference = plan?.origin.lon ?? INITIAL_CENTER[0];
   for (const route of plan?.routes ?? []) {
-    for (const coordinate of route.geometry) bounds.extend(coordinate);
+    for (const coordinate of route.geometry) bounds.extend(nearLongitude(coordinate, reference));
   }
   if (bounds.isEmpty()) {
     map.easeTo({ center: INITIAL_CENTER, zoom: 3.2, duration });
@@ -179,7 +184,7 @@ function endpointMarker(name: string, kind: 'Start' | 'Finish', coordinates: [nu
   marker.setAttribute('aria-label', `${kind}: ${name}`);
   const dot = document.createElement('span');
   dot.className = 'route-map__endpoint-icon';
-  dot.textContent = kind === 'Start' ? 'A' : 'B';
+  dot.textContent = kind === 'Start' ? 'O' : 'D';
   const label = document.createElement('span');
   label.className = 'route-map__endpoint-label';
   label.textContent = name.split(',').slice(0, 2).join(',');
@@ -205,39 +210,91 @@ function checkpointContent(checkpoint: Checkpoint, timezone: string | undefined)
   return content;
 }
 
-function forecastPoints(plan: Plan | null, hour: number): FeatureCollection<Point> {
-  const current = plan?.forecast.frames.find((frame) => frame.hour === Math.floor(hour));
-  const next = plan?.forecast.frames.find((frame) => frame.hour === Math.ceil(hour));
-  const fraction = hour - Math.floor(hour);
-  const nextWeights = fraction && next ? new Map(next.points.map(([lon, lat, weight]) => [`${lon},${lat}`, weight])) : null;
-  const features = (current?.points ?? []).flatMap(([lon, lat, weight]): Feature<Point>[] => {
-    const nextWeight = nextWeights?.get(`${lon},${lat}`);
-    if (fraction && nextWeight === undefined) return [];
-    const intensity = nextWeight === undefined ? weight : weight + (nextWeight - weight) * fraction;
-    if (intensity <= 0) return [];
-    return [{
-      type: 'Feature', properties: { weight: intensity },
-      geometry: { type: 'Point', coordinates: [lon, lat] },
-    }];
-  });
-  return { type: 'FeatureCollection', features };
+function clearance([x, y]: Coordinate, lines: Coordinate[][]) {
+  let nearest = Infinity;
+  const xScale = Math.cos(y * Math.PI / 180);
+  for (const line of lines) {
+    for (let index = 1; index < line.length; index += 1) {
+      const [startX, startY] = line[index - 1];
+      const [endX, endY] = line[index];
+      const ax = (startX - x) * xScale;
+      const ay = startY - y;
+      const dx = (endX - startX) * xScale;
+      const dy = endY - startY;
+      const squaredLength = dx * dx + dy * dy;
+      const fraction = squaredLength ? Math.max(0, Math.min(1, -(ax * dx + ay * dy) / squaredLength)) : 0;
+      nearest = Math.min(nearest, (ax + fraction * dx) ** 2 + (ay + fraction * dy) ** 2);
+    }
+  }
+  return nearest;
+}
+
+function routeMarkerPosition(route: Route, index: number, geometries: Coordinate[][], reference: number) {
+  const line = geometries[index];
+  if (line.length < 2) return null;
+  const portion = 0.43 + Math.min(index, 2) * 0.07;
+  const along = (line.length - 1) * portion;
+  const [a, b] = [line[Math.floor(along)], line[Math.ceil(along)]];
+  const fraction = along - Math.floor(along);
+  let best: Coordinate = [a[0] + fraction * (b[0] - a[0]), a[1] + fraction * (b[1] - a[1])];
+  const others = geometries.filter((_, i) => i !== index);
+  let bestClearance = clearance(best, others);
+  for (const mileFraction of [0.24, 0.36, 0.5, 0.64, 0.76]) {
+    const nearest = route.checkpoints.reduce<Checkpoint | undefined>((previous, point) => !previous
+      || Math.abs(point.distanceMi / route.distanceMi - mileFraction) < Math.abs(previous.distanceMi / route.distanceMi - mileFraction)
+      ? point : previous, undefined);
+    if (!nearest || nearest.distanceMi === 0 || nearest.distanceMi >= route.distanceMi) continue;
+    const point = nearLongitude([nearest.lon, nearest.lat], reference);
+    const distance = clearance(point, others);
+    if (distance > bestClearance) {
+      bestClearance = distance;
+      best = point;
+    }
+  }
+  return best;
+}
+
+function riskCheckpoint(map: MapView, plan: Plan | null, routeId: string, segmentIndex: number, point: PixelPoint) {
+  const route = plan?.routes.find((item) => item.id === routeId);
+  const segment = route?.segments[segmentIndex];
+  if (!segment || segment.risk === 'low' || segment.risk === 'moderate') return;
+  const ids = new Set(segment.checkpointIds);
+  let closest: Checkpoint | undefined;
+  let distance = Infinity;
+  for (const checkpoint of route?.checkpoints ?? []) {
+    if (!ids.has(checkpoint.id)) continue;
+    const coordinate = nearLongitude([checkpoint.lon, checkpoint.lat], map.getCenter().lng);
+    const pixels = map.project(coordinate).distSqr(point);
+    if (pixels < distance) {
+      distance = pixels;
+      closest = checkpoint;
+    }
+  }
+  return closest;
 }
 
 export default function RouteMap({
-  plan, selectedRouteId, selectedCheckpointId, forecastHour, showHeatmap, onSelectRoute, onSelectCheckpoint,
+  plan, selectedRouteId, selectedCheckpointId, forecastHour, forecastLayer, showHeatmap,
+  onSelectRoute, onSelectCheckpoint, onClearCheckpoint,
 }: RouteMapProps) {
   const container = useRef<HTMLDivElement>(null);
-  const callbacks = useRef({ onSelectRoute, onSelectCheckpoint });
+  const callbacks = useRef({ plan, selectedRouteId, onSelectRoute, onSelectCheckpoint });
+  const fittedTrip = useRef<string | undefined>(undefined);
+  const routeMarkers = useRef<Map<string, HTMLButtonElement>>(new Map());
+  const raster = useRef<{ signature: string; texture: NonNullable<ReturnType<typeof createForecastTexture>> } | null>(null);
   const [map, setMap] = useState<MapView | null>(null);
   const [unavailable, setUnavailable] = useState(false);
+  const forecast = plan?.forecast;
+  const grid = forecast?.grid;
+  const rasterSignature = useMemo(() => grid && [grid.columns, grid.rows, ...grid.bounds, ...grid.active].join(','), [grid]);
   const selectedCheckpoint = useMemo(
     () => plan?.routes.find((route) => route.id === selectedRouteId)?.checkpoints.find((checkpoint) => checkpoint.id === selectedCheckpointId),
     [plan, selectedRouteId, selectedCheckpointId],
   );
 
   useEffect(() => {
-    callbacks.current = { onSelectRoute, onSelectCheckpoint };
-  }, [onSelectRoute, onSelectCheckpoint]);
+    callbacks.current = { plan, selectedRouteId, onSelectRoute, onSelectCheckpoint };
+  }, [plan, selectedRouteId, onSelectRoute, onSelectCheckpoint]);
 
   useEffect(() => {
     const element = container.current;
@@ -266,7 +323,7 @@ export default function RouteMap({
         view = new maplibre.Map({
           container: element, style, center: INITIAL_CENTER, zoom: 3.2,
           minZoom: 2, maxZoom: 16, dragRotate: false, pitchWithRotate: false,
-          renderWorldCopies: false, maxPitch: 0, scrollZoom: false,
+          maxPitch: 0, scrollZoom: false,
           attributionControl: { compact: false },
         });
       } catch {
@@ -280,15 +337,23 @@ export default function RouteMap({
       activeMap.once('style.load', () => {
         addLayers(activeMap);
         activeMap.on('click', (event) => {
+          const selection = callbacks.current;
           const hitRadius = new maplibre.Point(6, 6);
           const area: [typeof event.point, typeof event.point] = [event.point.sub(hitRadius), event.point.add(hitRadius)];
-          const checkpoint = activeMap.queryRenderedFeatures(area, { layers: CHECKPOINT_LAYERS })[0];
+          const hits = activeMap.queryRenderedFeatures(area, { layers: CHECKPOINT_LAYERS });
+          const checkpoint = hits.find((hit) => hit.properties?.routeId === selection.selectedRouteId) ?? hits[0];
           if (checkpoint?.properties) {
-            callbacks.current.onSelectCheckpoint(checkpoint.properties.routeId, checkpoint.properties.checkpointId);
+            selection.onSelectCheckpoint(checkpoint.properties.routeId, checkpoint.properties.checkpointId);
             return;
           }
           const route = activeMap.queryRenderedFeatures(event.point, { layers: ROUTE_LAYERS })[0];
-          if (route?.properties) callbacks.current.onSelectRoute(route.properties.routeId);
+          if (!route?.properties) return;
+          const { routeId, segmentIndex } = route.properties;
+          const representative = routeId === selection.selectedRouteId
+            ? riskCheckpoint(activeMap, selection.plan, routeId, segmentIndex, event.point)
+            : undefined;
+          if (representative) selection.onSelectCheckpoint(routeId, representative.id);
+          else selection.onSelectRoute(routeId);
         });
         activeMap.on('mousemove', (event) => {
           const hasFeature = activeMap.queryRenderedFeatures(event.point, { layers: [...CHECKPOINT_LAYERS, ...ROUTE_LAYERS] }).length > 0;
@@ -310,14 +375,40 @@ export default function RouteMap({
   useEffect(() => {
     if (!map) return;
     setRouteData(map, plan);
-    fitTrip(map, plan);
+    const tripKey = plan ? `${plan.origin.lon},${plan.origin.lat}|${plan.destination.lon},${plan.destination.lat}|${plan.forecast.grid.bounds.join(',')}` : '';
+    if (fittedTrip.current !== tripKey) {
+      fitTrip(map, plan);
+      fittedTrip.current = tripKey;
+    }
     if (!plan) return;
+    const reference = plan.origin.lon;
     const geometry = plan.routes[0]?.geometry;
-    const start = endpointMarker(plan.origin.label, 'Start', geometry?.[0] ?? [plan.origin.lon, plan.origin.lat]).addTo(map);
-    const finish = endpointMarker(plan.destination.label, 'Finish', geometry?.at(-1) ?? [plan.destination.lon, plan.destination.lat]).addTo(map);
+    const start = endpointMarker(plan.origin.label, 'Start', nearLongitude(geometry?.[0] ?? [plan.origin.lon, plan.origin.lat], reference)).addTo(map);
+    const finish = endpointMarker(plan.destination.label, 'Finish', nearLongitude(geometry?.at(-1) ?? [plan.destination.lon, plan.destination.lat], reference)).addTo(map);
+    const geometries = plan.routes.map((route) => route.geometry.map((point) => nearLongitude(point, reference)));
+    const markers: maplibre.Marker[] = [];
+    plan.routes.forEach((route, index) => {
+      const position = routeMarkerPosition(route, index, geometries, reference);
+      if (!position) return;
+      const element = document.createElement('button');
+      const letter = routeLetter(plan, route);
+      element.type = 'button';
+      element.className = 'route-map__route-label';
+      element.textContent = letter;
+      element.setAttribute('aria-label', `Select route ${letter}, ${route.name}`);
+      element.title = `${letter} · ${route.name}`;
+      element.addEventListener('click', (event) => {
+        event.stopPropagation();
+        callbacks.current.onSelectRoute(route.id);
+      });
+      routeMarkers.current.set(route.id, element);
+      markers.push(new maplibre.Marker({ element, offset: [0, index % 2 ? 20 : -20] }).setLngLat(position).addTo(map));
+    });
     return () => {
       start.remove();
       finish.remove();
+      markers.forEach((marker) => marker.remove());
+      routeMarkers.current.clear();
     };
   }, [map, plan]);
 
@@ -330,27 +421,55 @@ export default function RouteMap({
       map.setFilter(`route-selected-${suffix}`, active);
       map.setFilter(`route-other-${suffix}`, other);
     }
+    const route = plan?.routes.find((item) => item.id === selectedRouteId);
+    const focusedSegment = route?.segments.findIndex((segment) => segment.risk !== 'low' && segment.risk !== 'moderate'
+      && selectedCheckpointId !== null && segment.checkpointIds.includes(selectedCheckpointId)) ?? -1;
+    map.setFilter('route-focus-case', ['all', active, ['==', ['get', 'segmentIndex'], focusedSegment]]);
     map.setFilter('checkpoint-selected-dot', active);
     map.setFilter('checkpoint-other-dot', other);
     const focus: ExpressionSpecification = ['all', active, ['==', ['get', 'checkpointId'], selectedCheckpointId ?? '']];
     map.setFilter('checkpoint-focus', focus);
     map.setFilter('checkpoint-focus-center', focus);
-  }, [map, selectedRouteId, selectedCheckpointId]);
+    for (const [id, element] of routeMarkers.current) element.setAttribute('aria-pressed', String(id === routeId));
+  }, [map, plan, selectedRouteId, selectedCheckpointId]);
 
   useEffect(() => {
     if (!map) return;
-    map.setLayoutProperty('corridor-heatmap', 'visibility', showHeatmap ? 'visible' : 'none');
-    if (!showHeatmap) return;
-    // Coalesce rapid slider changes and leave routes and the camera undisturbed.
+    if (!grid || !grid.active.length || !rasterSignature || !showHeatmap) {
+      if (map.getLayer(FORECAST_RASTER)) map.setLayoutProperty(FORECAST_RASTER, 'visibility', 'none');
+      return;
+    }
     const frame = requestAnimationFrame(() => {
-      map.getSource<GeoJSONSource>('corridor-forecast')?.setData(forecastPoints(plan, forecastHour));
+      if (raster.current?.signature !== rasterSignature) {
+        if (map.getLayer(FORECAST_RASTER)) map.removeLayer(FORECAST_RASTER);
+        if (map.getSource(FORECAST_SOURCE)) map.removeSource(FORECAST_SOURCE);
+        const texture = createForecastTexture(grid);
+        raster.current = texture ? { signature: rasterSignature, texture } : null;
+      }
+      if (!raster.current) return;
+      const { texture } = raster.current;
+      texture.paint(forecast.frames.find((entry) => entry.hour === forecastHour)?.values ?? [], forecastLayer);
+      const source = map.getSource<CanvasSource>(FORECAST_SOURCE);
+      if (!source) {
+        map.addSource(FORECAST_SOURCE, { type: 'canvas', canvas: texture.canvas, coordinates: texture.coordinates, animate: false });
+        map.addLayer({
+          id: FORECAST_RASTER, type: 'raster', source: FORECAST_SOURCE,
+          paint: { 'raster-fade-duration': 0, 'raster-resampling': 'nearest' },
+        }, map.getStyle().layers.find((layer) => layer.type === 'symbol')?.id ?? 'route-other-hit');
+        return;
+      }
+      if (map.getLayoutProperty(FORECAST_RASTER, 'visibility') === 'none') map.setLayoutProperty(FORECAST_RASTER, 'visibility', 'visible');
+      // Upload one updated texture without keeping the map's animation loop running.
+      source.play();
+      source.pause();
+      map.triggerRepaint();
     });
     return () => cancelAnimationFrame(frame);
-  }, [map, plan, forecastHour, showHeatmap]);
+  }, [map, forecast, grid, rasterSignature, forecastHour, forecastLayer, showHeatmap]);
 
   useEffect(() => {
     if (!map || !selectedCheckpoint) return;
-    const coordinates: [number, number] = [selectedCheckpoint.lon, selectedCheckpoint.lat];
+    const coordinates = nearLongitude([selectedCheckpoint.lon, selectedCheckpoint.lat], map.getCenter().lng);
     const point = map.project(coordinates);
     const canvas = map.getCanvas();
     if (point.x < 70 || point.x > canvas.clientWidth - 70 || point.y < 55 || point.y > canvas.clientHeight - 85) {
@@ -367,12 +486,17 @@ export default function RouteMap({
   }, [map, plan?.origin.timezone, selectedCheckpoint]);
 
   return (
-    <div className="route-map" aria-label="Interactive trip map" role="region">
+    <div className="route-map" aria-label="Interactive trip map" role="region" onKeyDown={(event) => {
+      if (event.key === 'Escape' && selectedCheckpointId && onClearCheckpoint) {
+        event.stopPropagation();
+        onClearCheckpoint();
+      }
+    }}>
       <div className="route-map__canvas" ref={container} />
       {!map && (
         <div className="route-map__status" role="status">
           <MapPin size={19} aria-hidden="true" />
-          <span>{unavailable ? 'Map unavailable on this device. Route details are available below.' : 'Loading map…'}</span>
+          <span>{unavailable ? 'Map unavailable on this device. Use the route comparison and ETA checkpoints.' : 'Loading map…'}</span>
         </div>
       )}
       {map && (

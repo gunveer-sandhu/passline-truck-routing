@@ -129,6 +129,39 @@
   line-height: 1.35;
 }
 
+.route-map__route-label {
+  z-index: 1;
+  display: grid;
+  place-items: center;
+  inline-size: 30px;
+  block-size: 30px;
+  padding: 0;
+  border: 1px solid #b8cbc3;
+  border-radius: 8px;
+  background: #fbfdfc;
+  box-shadow: 0 2px 6px #1933293b;
+  color: #173a32;
+  font-family: inherit;
+  font-size: 12px;
+  font-weight: 750;
+  line-height: 1;
+  cursor: pointer;
+}
+
+.route-map__route-label[aria-pressed='true'],
+.route-map__route-label:hover {
+  z-index: 2;
+  border-color: white;
+  background: #126a5e;
+  color: #fff;
+}
+
+.route-map__route-label:focus-visible {
+  z-index: 3;
+  outline: 2px solid #0b6353;
+  outline-offset: 2px;
+}
+
 .route-map__popup {
   z-index: 2;
   pointer-events: none;
@@ -184,4 +217,8 @@
   .route-map__endpoint-label { max-inline-size: 90px; }
   .route-map__controls { inset-block-start: 8px; inset-inline-end: 8px; }
   .route-map .maplibregl-ctrl.maplibregl-ctrl-attrib { font-size: 9px; }
+}
+
+@media (pointer: coarse) {
+  .route-map__route-label { inline-size: 34px; block-size: 34px; }
 }

@@ -22,7 +22,7 @@ logger = logging.getLogger(__name__)
 ROUTING_URL = os.getenv("VALHALLA_URL", "https://valhalla1.openstreetmap.de/route")
 WEATHER_URL = os.getenv("WEATHER_API_URL", "https://api.open-meteo.com/v1/forecast")
 GEOCODING_URL = os.getenv("GEOCODING_API_URL", "https://geocoding-api.open-meteo.com/v1/search")
-USER_AGENT = "WeatherAwareTruckRouting/1.0 (Spotter coding assessment)"
+USER_AGENT = "Passline/1.1 (truck route assessment)"
 VALHALLA_REQUEST = Lock()
 VALHALLA_LAST_STARTED = 0.0
 WEATHER_FIELDS = ("wind_speed_10m", "rain", "showers", "snowfall")
@@ -53,14 +53,16 @@ def fetch(url, params, ttl, *, valhalla=False):
     cached = cache.get(key)
     if cached is not None:
         return cached
+    headers = {"User-Agent": USER_AGENT}
     if valhalla and "openstreetmap.de/" in url:
+        headers["X-Client-Id"] = "passline-assessment"
         # The shared FOSSGIS endpoint is intended for low-volume use.
         global VALHALLA_LAST_STARTED
         with VALHALLA_REQUEST:
             sleep(max(0, 1.0 - monotonic() + VALHALLA_LAST_STARTED))
             VALHALLA_LAST_STARTED = monotonic()
     try:
-        with urlopen(Request(endpoint, headers={"User-Agent": USER_AGENT}), timeout=12) as response:
+        with urlopen(Request(endpoint, headers=headers), timeout=12) as response:
             payload = json.load(response)
     except HTTPError as exc:
         raise ProviderError(exc.code) from exc
@@ -162,7 +164,8 @@ def truck_routes(origin, destination):
         raise PlanError("routes_unavailable", "Routing is temporarily unavailable. Try again soon.", 503) from exc
     if not direct:
         raise PlanError("no_routes", "No truck route found between these places.", 422)
-    if min(road.miles[-1] for road in direct) > MAX_ROUTE_MI:
+    direct = [road for road in direct if road.miles[-1] <= MAX_ROUTE_MI]
+    if not direct:
         raise PlanError("trip_too_long", f"Choose a trip of up to {MAX_ROUTE_MI:,} routed miles.", 422)
     routes = []
     fastest = min(road.seconds[-1] for road in direct)
@@ -191,6 +194,10 @@ def weather_key(point):
     return tuple(round(value, 3) for value in point)
 
 
+def measurement(value):
+    return value if finite_number(value) and value >= 0 else None
+
+
 @dataclass(frozen=True)
 class HourlyWeather:
     start: int
@@ -202,19 +209,27 @@ class HourlyWeather:
     def at(self, moment):
         location = (moment.timestamp() - self.start) / 3600
         lo = floor(location)
+        if not 0 <= lo < len(self.wind):
+            return None
         end = lo + 1
-        if lo < 0 or end >= len(self.wind):
-            return None
         fraction = location - lo
-        wind_a = self.wind[lo]
-        wind_b = self.wind[end] if fraction else wind_a
-        rain, showers, snow = self.rain[end], self.showers[end], self.snow[end]
-        if not all(finite_number(x) and x >= 0 for x in (wind_a, wind_b, rain, showers, snow)):
-            return None
         # Wind is an instantaneous 10 m model value. Precipitation is the
         # preceding hour total at each timestamp, so use the next bucket end.
-        wind_speed = wind_a + fraction * (wind_b - wind_a)
-        return Weather(wind_speed, (rain + showers) / 25.4, snow / 2.54)
+        wind_a = measurement(self.wind[lo])
+        wind_b = measurement(self.wind[end]) if end < len(self.wind) else None
+        wind = wind_a if not fraction else (
+            wind_a + fraction * (wind_b - wind_a) if wind_a is not None and wind_b is not None else None
+        )
+        rain, snow = None, None
+        if end < len(self.wind):
+            large_scale = measurement(self.rain[end])
+            convective = measurement(self.showers[end])
+            snowfall = measurement(self.snow[end])
+            if large_scale is not None and convective is not None:
+                rain = (large_scale + convective) / 25.4
+            if snowfall is not None:
+                snow = snowfall / 2.54
+        return Weather(wind, rain, snow) if any(value is not None for value in (wind, rain, snow)) else None
 
 
 def fetch_weather_batch(points, start_day, end_day):
@@ -242,9 +257,14 @@ def fetch_weather_batch(points, start_day, end_day):
         try:
             hourly = item["hourly"]
             timestamps = hourly["time"]
-            series = tuple(hourly[field] for field in WEATHER_FIELDS)
-            if len(timestamps) > 1 and all(len(values) == len(timestamps) for values in series):
-                data[point] = HourlyWeather(timestamps[0], *series)
+            if len(timestamps) < 2 or not all(t == timestamps[0] + i * 3600 for i, t in enumerate(timestamps)):
+                continue
+            missing = [None] * len(timestamps)
+            series = []
+            for field in WEATHER_FIELDS:
+                values = hourly.get(field)
+                series.append(values if isinstance(values, list) and len(values) == len(timestamps) else missing)
+            data[point] = HourlyWeather(timestamps[0], *series)
         except (KeyError, IndexError, TypeError, ValueError):
             logger.info("Skipped a weather location without a valid hourly series")
     return data
