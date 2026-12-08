@@ -1,0 +1,187 @@
+.route-map {
+  position: relative;
+  isolation: isolate;
+  inline-size: 100%;
+  block-size: 100%;
+  min-block-size: 300px;
+  overflow: hidden;
+  border: 1px solid #dbe5de;
+  border-radius: 10px;
+  background: #e9eee7;
+}
+
+.route-map__canvas {
+  position: absolute;
+  inset: 0;
+  font-family: inherit;
+}
+
+.route-map .maplibregl-canvas:focus-visible {
+  outline: 2px solid #126a5e;
+  outline-offset: -3px;
+}
+
+.route-map__status {
+  position: absolute;
+  inset: 0;
+  display: grid;
+  place-content: center;
+  justify-items: center;
+  gap: 7px;
+  padding: 40px;
+  color: #4a6359;
+  text-align: center;
+  font-size: 0.82rem;
+  font-weight: 650;
+  pointer-events: none;
+}
+
+.route-map__controls {
+  position: absolute;
+  z-index: 2;
+  inset-block-start: 12px;
+  inset-inline-end: 12px;
+  display: grid;
+  gap: 8px;
+}
+
+.route-map__zoom,
+.route-map__controls > button {
+  border: 1px solid #c9d5ce;
+  border-radius: 8px;
+  background: #fff;
+  box-shadow: 0 2px 8px #15382b16;
+}
+
+.route-map__controls button {
+  display: grid;
+  place-items: center;
+  inline-size: 40px;
+  block-size: 40px;
+  padding: 0;
+  color: #18382f;
+  background: #fff;
+  cursor: pointer;
+}
+
+.route-map__zoom button {
+  border: 0;
+  border-radius: 7px 7px 0 0;
+}
+
+.route-map__zoom button + button {
+  border-block-start: 1px solid #e0e8e2;
+  border-radius: 0 0 7px 7px;
+}
+
+.route-map__controls button:hover {
+  color: #075e4f;
+  background: #e9f6ef;
+}
+
+.route-map__controls button:focus-visible {
+  outline: 2px solid #126a5e;
+  outline-offset: -3px;
+}
+
+.route-map__endpoint {
+  display: grid;
+  place-items: center;
+  pointer-events: none;
+}
+
+.route-map__endpoint-icon {
+  display: grid;
+  place-items: center;
+  inline-size: 25px;
+  block-size: 25px;
+  border: 2px solid white;
+  border-radius: 50%;
+  background: #126a5e;
+  color: white;
+  box-shadow: 0 1px 6px #172e2b48;
+  font-family: inherit;
+  font-size: 11px;
+  font-weight: 750;
+  line-height: 1;
+}
+
+.route-map__endpoint--finish .route-map__endpoint-icon {
+  background: #203d38;
+}
+
+.route-map__endpoint-label {
+  position: absolute;
+  inset-block-start: calc(100% + 4px);
+  inset-inline-start: 50%;
+  transform: translateX(-50%);
+  max-inline-size: 135px;
+  overflow: hidden;
+  padding: 2px 5px;
+  border-radius: 4px;
+  color: #17362d;
+  background: #f9fcf4ee;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-family: inherit;
+  font-size: 11px;
+  font-weight: 720;
+  line-height: 1.35;
+}
+
+.route-map__popup {
+  z-index: 2;
+  pointer-events: none;
+}
+
+.route-map__popup .maplibregl-popup-content {
+  min-inline-size: 150px;
+  padding: 11px 13px;
+  border-radius: 8px;
+  box-shadow: 0 2px 14px #162d2a29;
+}
+
+.route-map__checkpoint {
+  display: grid;
+  grid-template-columns: 1fr auto;
+  align-items: center;
+  gap: 4px 11px;
+  color: #1d3a31;
+  font-family: inherit;
+  font-size: 12px;
+  line-height: 1.35;
+}
+
+.route-map__checkpoint-risk {
+  font-size: 11px;
+  font-weight: 750;
+}
+
+.route-map__checkpoint p {
+  grid-column: 1 / -1;
+  margin: 0;
+  color: #384e46;
+  font-size: 11px;
+  line-height: 1.35;
+}
+
+.route-map__checkpoint .route-map__checkpoint-reason {
+  margin-block-start: 3px;
+  color: #52645c;
+}
+
+.route-map .maplibregl-ctrl.maplibregl-ctrl-attrib {
+  margin: 0 4px 3px 0;
+  border-radius: 4px;
+  color: #3c5048;
+  background: #ffffffd9;
+  font-family: inherit;
+  font-size: 10px;
+  line-height: 1.45;
+}
+
+@media (max-width: 480px) {
+  .route-map__endpoint-label { max-inline-size: 90px; }
+  .route-map__controls { inset-block-start: 8px; inset-inline-end: 8px; }
+  .route-map .maplibregl-ctrl.maplibregl-ctrl-attrib { font-size: 9px; }
+}
