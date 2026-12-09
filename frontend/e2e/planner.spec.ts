@@ -390,7 +390,31 @@ test('explains the ranking with the actual severe-mile comparison', async ({ pag
   await expect(decidingRow.getByRole('cell', { name: '0 mi', exact: true })).toBeVisible()
   await expect(decidingRow.getByRole('cell', { name: '25 mi', exact: true })).toBeVisible()
   await expect(decidingRow).toContainText('Decides')
-  await expect(page.getByRole('row').filter({ hasText: 'Weighted average risk' })).toBeVisible()
+  const riskRow = page.getByRole('row').filter({ hasText: 'Weighted average risk' })
+  await expect(riskRow.getByRole('cell')).toHaveText(['0.17', '0.60'])
+  const timeRow = page.getByRole('row').filter({ hasText: 'Drive time' })
+  await expect(timeRow.getByRole('cell')).toHaveText(['5h 13m', '6h 14m'])
+})
+
+test('shows the deciding difference when two drive times round to the same minute', async ({ page, request }) => {
+  const sample = await (await request.get('/api/demo?scenario=passing-rain&departureOffsetHours=12')).json() as Plan
+  const ranking = sample.ranking!
+  const [winner, runnerUp] = ranking.eligibleRouteIds
+  ranking.values[winner].durationMinutes = 282.9183
+  ranking.values[runnerUp].durationMinutes = 282.9212
+  const trip = { ...sample, mode: 'live', sample: undefined }
+  const id = 'c'.repeat(32)
+  await page.route('**/api/plans', route => route.fulfill({ status: 202, json: { id, status: 'routing' } }))
+  await page.route(`**/api/plans/${id}`, route => route.fulfill({ json: { id, status: 'complete', plan: trip } }))
+
+  await page.getByRole('button', { name: 'Compare live routes' }).click()
+  const comparison = 'Wins on drive time with 282.918 min vs. 282.921 min'
+  await expect(page.locator('.decision-copy')).toContainText(comparison)
+  await expect(routeComparison(page).locator('.route-card.is-recommended')).toContainText(comparison)
+  await page.getByText('Ranking details', { exact: true }).click()
+  const timeRow = page.getByRole('row').filter({ hasText: 'Drive time' })
+  await expect(timeRow).toContainText('Decides')
+  await expect(timeRow.getByRole('cell')).toHaveText(['282.918 min', '282.921 min'])
 })
 
 test('the sample and expanded checkpoint controls pass automated accessibility checks', async ({ page }) => {

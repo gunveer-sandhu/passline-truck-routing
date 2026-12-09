@@ -1,5 +1,5 @@
 import { Temporal } from '@js-temporal/polyfill'
-import type { ForecastLayer, Plan, Risk, Route, Sample } from './types'
+import type { ForecastLayer, Plan, RankingValues, Risk, Route, Sample } from './types'
 
 export const SAMPLE_SCENARIOS = {
   washington: { label: 'Moving storm', layer: 'wind', hint: 'Change the departure or load to compare your options.' },
@@ -20,17 +20,17 @@ export const RISK_LABELS: Record<Risk, string> = {
 }
 
 const number = new Intl.NumberFormat('en-US', { maximumFractionDigits: 1 })
+const riskScore = new Intl.NumberFormat('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 })
 export const formatMileMarker = (miles: number) => number.format(miles)
 export const formatMiles = (miles: number) => miles > 0 && miles < 0.05 ? '<0.1 mi' : `${formatMileMarker(miles)} mi`
 export const formatWeight = (pounds: number) => `${number.format(pounds)} lb`
 export const formatReading = (value: number | null | undefined) => value == null ? '—' : String(value)
-export const formatRankingNumber = new Intl.NumberFormat('en-US', { maximumFractionDigits: 8 }).format
 
 export const RANK_METRICS = [
-  { key: 'severeMi', criterion: 'severeMi', label: 'Severe miles', unit: 'mi' },
-  { key: 'highMi', criterion: 'highMi', label: 'High miles', unit: 'mi' },
-  { key: 'averageRisk', criterion: 'averageRisk', label: 'Weighted average risk', unit: '' },
-  { key: 'durationMinutes', criterion: 'duration', label: 'Drive time', unit: 'min' },
+  { key: 'severeMi', criterion: 'severeMi', label: 'Severe miles' },
+  { key: 'highMi', criterion: 'highMi', label: 'High miles' },
+  { key: 'averageRisk', criterion: 'averageRisk', label: 'Weighted average risk' },
+  { key: 'durationMinutes', criterion: 'duration', label: 'Drive time' },
 ] as const
 
 export function routeLetter(plan: Plan | null, route: Route) {
@@ -54,6 +54,20 @@ export function formatDuration(minutes: number) {
   const remainder = total % 60
   if (!hours) return `${remainder}m`
   return remainder ? `${hours}h ${remainder}m` : `${hours}h`
+}
+
+export function formatRankingPair(key: keyof RankingValues, first: number, second: number) {
+  const formatPair = (format: (value: number) => string) => [format(first), format(second)] as const
+  const isTime = key === 'durationMinutes'
+  const isRisk = key === 'averageRisk'
+  let pair = formatPair(isTime ? formatDuration : isRisk ? riskScore.format : formatMiles)
+  const unit = isTime ? ' min' : isRisk ? '' : ' mi'
+  // Show extra precision only when the usual display hides a difference in the ranking values.
+  for (let digits = isTime ? 1 : isRisk ? 3 : 2; first !== second && pair[0] === pair[1] && digits <= 8; digits++) {
+    const format = new Intl.NumberFormat('en-US', { maximumFractionDigits: digits }).format
+    pair = formatPair(value => `${format(value)}${unit}`)
+  }
+  return pair
 }
 
 export function localDeparture(timezone: string | undefined) {
@@ -121,10 +135,8 @@ export function recommendationReason(plan: Plan, route: Route) {
   if (contender && winnerRank && contenderRank) {
     const metric = RANK_METRICS.find(item => item.criterion === plan.recommendationCriterion)
     if (metric) {
-      const unit = metric.unit ? ` ${metric.unit}` : ''
-      const winner = formatRankingNumber(winnerRank[metric.key])
-      const next = formatRankingNumber(contenderRank[metric.key])
-      return `Wins on ${metric.label.toLowerCase()} with ${winner}${unit} vs. ${next}${unit} for ${contender.name}.`
+      const [winner, next] = formatRankingPair(metric.key, winnerRank[metric.key], contenderRank[metric.key])
+      return `Wins on ${metric.label.toLowerCase()} with ${winner} vs. ${next} for ${contender.name}.`
     }
     if (plan.recommendationCriterion === 'tie') {
       return `All four metrics tie with ${contender.name}. Provider order decides.`

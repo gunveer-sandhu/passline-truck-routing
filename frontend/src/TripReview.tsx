@@ -2,7 +2,7 @@ import { lazy, Suspense, useEffect, useId, useRef, useState } from 'react'
 import type { CSSProperties } from 'react'
 import { AlertTriangle, ArrowRight, Check, ChevronRight, Clock, CloudRain, CloudRainWind, Info, Layers3, Map, MapPin, Pause, Play, Snowflake, Wind, X } from 'lucide-react'
 import { FORECAST_LAYERS } from './forecast'
-import { exposureMiles, formatDuration, formatMileMarker, formatMiles, formatRankingNumber, formatReading, formatTime, formatWeight, nearestForecastFrame, recommendationReason, RANK_METRICS, RISK_LABELS, RISK_LEVELS, routeLetter, SAMPLE_SCENARIOS } from './planner'
+import { exposureMiles, formatDuration, formatMileMarker, formatMiles, formatRankingPair, formatReading, formatTime, formatWeight, nearestForecastFrame, recommendationReason, RANK_METRICS, RISK_LABELS, RISK_LEVELS, routeLetter, SAMPLE_SCENARIOS } from './planner'
 import type { ForecastLayer, Plan, Risk, Route } from './types'
 
 const RouteMap = lazy(() => import('./RouteMap'))
@@ -325,21 +325,21 @@ function RankingDetails({ plan, recommended }: { plan: Plan; recommended?: Route
             <tbody>
               {RANK_METRICS.map(metric => {
                 const decisive = metric.criterion === plan.recommendationCriterion
-                const unit = metric.unit ? ` ${metric.unit}` : ''
+                const [bestValue, secondValue] = formatRankingPair(metric.key, best[metric.key], second[metric.key])
                 return (
                   <tr key={metric.key} className={decisive ? 'ranking-decides' : undefined}>
                     <th scope="row">
                       {metric.label}
                       {decisive && <span className="ranking-tag">Decides</span>}
                     </th>
-                    <td>{formatRankingNumber(best[metric.key])}{unit}</td>
-                    <td>{formatRankingNumber(second[metric.key])}{unit}</td>
+                    <td>{bestValue}</td>
+                    <td>{secondValue}</td>
                   </tr>
                 )
               })}
             </tbody>
           </table>
-          <p>Lower values win in this order. Average risk uses a 0–4 severity scale. A complete tie uses provider route order.</p>
+          <p>Lower values win in this order. Values are rounded for display. Average risk uses a 0–4 scale. A complete tie uses provider route order.</p>
         </>
       ) : <p>{recommended ? recommendationReason(plan, recommended) : 'Every route is ineligible for recommendation.'}</p>}
       {excluded.length > 0 && (
@@ -382,7 +382,7 @@ export function RouteComparison({ plan, selectedRoute, onSelectRoute }: Comparis
                 {isRecommended && <span className="recommended-label"><Check size={14} strokeWidth={2.6} aria-hidden="true" /> Recommended</span>}
                 <span className="route-card-heading">
                   <strong><span className="route-letter" aria-label={`Route ${routeLetter(plan, route)}`}>{routeLetter(plan, route)}</span> {route.name}</strong>
-                  <span className="route-trip"><b>{formatDuration(route.durationMinutes)}</b><span aria-hidden="true" />{formatMiles(route.distanceMi)}</span>
+                  <span className="route-trip"><b>{formatDuration(plan?.ranking?.values[route.id]?.durationMinutes ?? route.durationMinutes)}</b><span aria-hidden="true" />{formatMiles(route.distanceMi)}</span>
                 </span>
                 <span className="route-description">{description}</span>
                 <span className="exposure-bar" aria-hidden="true">
