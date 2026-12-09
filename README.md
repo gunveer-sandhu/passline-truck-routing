@@ -2,9 +2,11 @@
 
 Passline compares truck routes using the weather forecast at each checkpoint ETA. It opens on a Seattle-to-Spokane replay with captured Valhalla road geometry and simulated weather. The replay runs without a routing or forecast API call, and the live planner uses Valhalla and Open-Meteo.
 
-## Production status
+## Live app
 
-Public hosting is pending. The production image has been built and verified locally. Start it with the Docker commands below.
+[Open Passline on Render](https://passline-truck-routing.onrender.com/)
+
+Render's Free web service can take about a minute to wake after it has been idle. [Render Free service limits](https://render.com/docs/free)
 
 ## Try it
 
@@ -91,15 +93,16 @@ The browser suite runs the compiled app and Django from one origin. It controls 
 | Check | Observed result |
 | --- | --- |
 | Production build and regression tests | Frontend production build passed locally. 34 Django tests and 20 Playwright checks passed, including automated Axe checks and the 390 px touch layout. Independent checks covered the trip form, all four sample trips, route and checkpoint controls, and map controls on desktop and narrow screens. |
+| Hosted app | The public page, compiled assets, health endpoint, 49-frame sample, and U.S. ZIP search returned HTTP 200. The Seattle-to-Spokane live comparison returned three truck routes with hourly forecast readings. The browser reached +48 hours and opened the map guide at 390 px without horizontal overflow. |
 | Live trips | The Seattle city-center trip to Spokane returned three routes. A separate trip from Seattle ZIP 98101 to Spokane returned two, and Valdez to Glennallen returned one. Each showed 49 weather frames and reported when fewer than three routes were available. |
 | Fault recovery | Routing HTTP 503 kept the previous comparison visible and retry returned three routes. A weather HTTP 503 kept the route visible as Unknown. Retrying restored 49 frames for the one available Port Angeles to Forks route. Cancel returned a confirmed server cancellation and preserved the last result. |
 | Cold start | Fresh container from an already-built image reached health in **1.92 s**. In fresh Chrome contexts, the sample decision appeared in **0.41 s desktop / 0.42 s touch emulation**. Map controls appeared in **1.76 s / 1.30 s**. |
 | Uncached plan | Seattle to Spokane at 10-mile spacing acknowledged the request in **7 ms** and displayed the live result in **7.50 s**. Passline's in-memory cache was empty for the trip. Upstream cache state is unknown. |
 | Forecast scrub | All 49 hourly positions checked. In a continuous local Chrome scrub, frame callback intervals were **12.7 ms desktop / 12.6 ms touch emulation at p95**, with **zero additional network requests**. |
 
-Timings are single local measurements on Windows with Docker Desktop and Chromium, using a 1440 px-wide desktop viewport and 390×844 touch emulation. Hosted performance remains to be measured.
+Timings are single local measurements on Windows with Docker Desktop and Chromium, using a 1440 px-wide desktop viewport and 390×844 touch emulation.
 
-The earlier [GitHub Actions run](https://github.com/gunveer-sandhu/passline-truck-routing/actions/runs/48099350981) passed Django and Vite, then hit the 12-minute job limit during Playwright's Ubuntu dependency install. The updated workflow uses the runner's preinstalled Chrome on Ubuntu 24.04. Its browser command passed locally, and a fresh GitHub run is pending.
+An earlier CI run passed Django and Vite, then hit the 12-minute job limit while installing Playwright's Ubuntu dependencies. The updated workflow uses the runner's preinstalled Chrome on Ubuntu 24.04 and passed all three checks on GitHub. [Timed-out run](https://github.com/gunveer-sandhu/passline-truck-routing/actions/runs/48099350981) · [Passing run](https://github.com/gunveer-sandhu/passline-truck-routing/actions/runs/48244473695)
 
 ## Run the container
 
@@ -108,7 +111,7 @@ docker build -t passline .
 docker run --rm -p 127.0.0.1:8080:8080 passline
 ```
 
-The Docker image serves the Vite build and Django from one origin at port 8080. The deployment health check is `GET /api/health`. The [Render blueprint](https://render.com/deploy?repo=https://github.com/gunveer-sandhu/passline-truck-routing) generates a Django secret and selects a free Docker web service. Render may take a moment to wake a free service after it has been idle.
+The Docker image serves the Vite build and Django from one origin at port 8080. The deployment health check is `GET /api/health`. The Blueprint generates a Django secret and selects a free Docker web service. [Deploy with the Render Blueprint](https://render.com/deploy?repo=https://github.com/gunveer-sandhu/passline-truck-routing)
 
 | Endpoint | Purpose |
 | --- | --- |
