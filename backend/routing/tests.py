@@ -54,6 +54,15 @@ class RiskTests(SimpleTestCase):
         self.assertEqual(half_hour.snow, 1)
         self.assertEqual(series.at(DEPARTURE + timedelta(hours=1)), Weather(40, 1, None))
 
+    def test_rain_conversion_keeps_exact_thresholds(self):
+        cases = [(0.01, 2.53, .10, 1), (25.1, .3, 1.00, 3), (25.1, .31, 1.0004, 4)]
+        for rain, showers, displayed, level in cases:
+            with self.subTest(rain=rain, showers=showers):
+                series = HourlyWeather(int(DEPARTURE.timestamp()), [0, 0], [0, rain], [0, showers], [0, 0])
+                weather = series.at(DEPARTURE)
+                self.assertEqual(classify(weather, 0).level, level)
+                self.assertEqual(weather.json()["rainInHr"], displayed)
+
     def test_partial_evidence_only_supports_the_decisive_no_travel_tier(self):
         severe_wind = classify(Weather(52.5, None, None), 30_000)
         self.assertEqual(severe_wind.level, 5)

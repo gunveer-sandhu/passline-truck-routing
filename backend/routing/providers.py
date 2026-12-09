@@ -260,7 +260,8 @@ class HourlyWeather:
             convective = measurement(self.showers[end])
             snowfall = measurement(self.snow[end])
             if large_scale is not None and convective is not None:
-                rain = (large_scale + convective) / 25.4
+                # Remove conversion noise before comparing exact rain thresholds.
+                rain = round((large_scale + convective) / 25.4, 12)
             if snowfall is not None:
                 snow = snowfall / 2.54
         return Weather(wind, rain, snow) if any(value is not None for value in (wind, rain, snow)) else None
