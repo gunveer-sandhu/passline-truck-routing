@@ -116,12 +116,39 @@ class PlanningTests(SimpleTestCase):
         self.assertEqual(result["recommendedRouteId"], "route-3")
         self.assertEqual(result["recommendationCriterion"], "severeMi")
         self.assertEqual([r["summary"]["maxRisk"] for r in result["routes"]], ["no_travel", "severe", "high"])
+        self.assertEqual(result["ranking"], {
+            "eligibleRouteIds": ["route-3", "route-2"],
+            "comparedRouteId": "route-2",
+            "values": {
+                "route-3": {"severeMi": 0, "highMi": 60, "averageRisk": 2, "durationMinutes": 80},
+                "route-2": {"severeMi": 60, "highMi": 0, "averageRisk": 3, "durationMinutes": 60},
+            },
+        })
 
     def test_equal_risk_breaks_ties_on_travel_time(self):
         result = build_plan([road("Slow"), road("Fast", seconds=2100)], ORIGIN, DESTINATION, DEPARTURE,
                             0, 25, mode="live", lookup=lambda *_: Weather(5, 0, 0))
         self.assertEqual(result["recommendedRouteId"], "route-2")
         self.assertEqual(result["recommendationCriterion"], "duration")
+        self.assertEqual(result["ranking"]["values"]["route-2"]["durationMinutes"], 35)
+        self.assertEqual(result["ranking"]["values"]["route-1"]["durationMinutes"], 60)
+
+    def test_equal_severe_and_high_miles_use_weighted_average_before_time(self):
+        roads = [road("Fast", seconds=2100), road("Lower average", -119, seconds=4200)]
+        plan = build_plan(roads, ORIGIN, DESTINATION, DEPARTURE, 0, 25, mode="live",
+                          lookup=lambda point, _: Weather(25 if point[0] < -119.5 else 5, 0, 0))
+        self.assertEqual(plan["recommendationCriterion"], "averageRisk")
+        self.assertEqual(plan["ranking"]["eligibleRouteIds"], ["route-2", "route-1"])
+        self.assertEqual(plan["ranking"]["values"]["route-1"]["averageRisk"], 1)
+        self.assertEqual(plan["ranking"]["values"]["route-2"]["averageRisk"], 0)
+
+    def test_exact_ties_keep_provider_order_with_same_comparison_values(self):
+        plan = build_plan([road("First"), road("Second")], ORIGIN, DESTINATION, DEPARTURE,
+                          0, 25, mode="live", lookup=lambda *_: Weather(5, 0, 0))
+        self.assertEqual(plan["recommendationCriterion"], "tie")
+        self.assertEqual(plan["recommendedRouteId"], "route-1")
+        self.assertEqual(plan["ranking"]["comparedRouteId"], "route-2")
+        self.assertEqual(plan["ranking"]["values"]["route-1"], plan["ranking"]["values"]["route-2"])
 
     def test_fewer_high_miles_precedes_better_average_risk(self):
         def lookup(point, _):
@@ -141,6 +168,7 @@ class PlanningTests(SimpleTestCase):
         response = build_plan([road()], ORIGIN, DESTINATION, DEPARTURE, 0, 25, mode="live", lookup=lambda *_: None)
         self.assertIsNone(response["recommendedRouteId"])
         self.assertIsNone(response["recommendationCriterion"])
+        self.assertEqual(response["ranking"], {"eligibleRouteIds": [], "comparedRouteId": None, "values": {}})
         self.assertEqual(response["routes"][0]["summary"]["unknownMi"], 60)
         self.assertIsNone(response["routes"][0]["summary"]["averageRisk"])
         cells = response["forecast"]["grid"]["active"]
@@ -195,14 +223,27 @@ class EndpointTests(SimpleTestCase):
                     "timezone": "America/Los_Angeles", "country_code": "US",
                     "admin1": state, "feature_code": "PPL"}
 
-        with patch("routing.providers.fetch", return_value={
-            "results": [provider_place(1, "Maine"), provider_place(2, "Oregon")]
-        }) as geocode:
-            response = self.client.get("/api/places", {"q": "Portland, OR"})
-        search_parameters = geocode.call_args.args[1]
-        self.assertEqual(search_parameters["name"], "Portland")
-        self.assertEqual(search_parameters["countryCode"], "US")
-        self.assertEqual([(p["id"], p["label"]) for p in response.json()["places"]], [("2", "Portland, OR")])
+        for query in ("Portland, OR", "Portland or"):
+            with self.subTest(query=query), patch("routing.providers.fetch", return_value={
+                "results": [provider_place(1, "Maine"), provider_place(2, "Oregon")]
+            }) as geocode:
+                response = self.client.get("/api/places", {"q": query})
+                search_parameters = geocode.call_args.args[1]
+                self.assertEqual(search_parameters["name"], "Portland")
+                self.assertEqual(search_parameters["countryCode"], "US")
+                self.assertEqual([(p["id"], p["label"]) for p in response.json()["places"]], [("2", "Portland, OR")])
+
+    def test_bare_city_and_zip_searches_only_return_us_matches(self):
+        washington = {"id": 1, "name": "Vancouver", "latitude": 45.63, "longitude": -122.67,
+                      "country_code": "US", "admin1": "Washington", "feature_code": "PPL", "postcodes": ["98660"]}
+        canada = {**washington, "id": 2, "latitude": 49.28, "longitude": -123.12,
+                  "country_code": "CA", "admin1": "British Columbia"}
+        for query in ("Vancouver", "98660"):
+            with self.subTest(query=query), patch("routing.providers.fetch", return_value={"results": [canada, washington]}) as geocode:
+                response = self.client.get("/api/places", {"q": query})
+                search_parameters = geocode.call_args.args[1]
+                self.assertEqual((search_parameters["name"], search_parameters["countryCode"]), (query, "US"))
+                self.assertEqual([place["label"] for place in response.json()["places"]], ["Vancouver, WA"])
 
     def test_demo_is_complete_and_changes_when_spacing_changes(self):
         default = self.client.get("/api/demo").json()
@@ -256,6 +297,33 @@ class EndpointTests(SimpleTestCase):
                 self.assertTrue(any(cp.get("rule") == ">1.00 in/h rain" for cp in b["checkpoints"]))
                 self.assertTrue(any(cp["weather"] and cp["weather"]["snowInHr"] is None for cp in c["checkpoints"]))
 
+    def test_mountain_snow_makes_both_i90_routes_ineligible_at_snoqualmie_pass(self):
+        for spacing in (10, 25, 50):
+            with self.subTest(spacing=spacing):
+                plan = self.client.get("/api/demo", {"scenario": "mountain-snow", "spacingMi": spacing}).json()
+                self.assertEqual(plan["recommendedRouteId"], "route-3")
+                self.assertEqual(plan["ranking"]["eligibleRouteIds"], ["route-3"])
+                self.assertEqual(len(plan["forecast"]["frames"]), 49)
+                for route in plan["routes"][:2]:
+                    checkpoint = next(point for point in route["checkpoints"] if point["distanceMi"] == 50)
+                    self.assertEqual(checkpoint["label"], "Snoqualmie Pass")
+                    self.assertEqual(checkpoint["risk"], "no_travel")
+                    self.assertEqual(checkpoint["rule"], ">3.0 in/h snow")
+                    self.assertGreater(checkpoint["weather"]["snowInHr"], 3)
+
+    def test_passing_rain_changes_the_recommendation_after_the_storm_clears(self):
+        for spacing in (10, 25, 50):
+            with self.subTest(spacing=spacing):
+                options = {"scenario": "passing-rain", "spacingMi": spacing}
+                morning = self.client.get("/api/demo", options).json()
+                evening = self.client.get("/api/demo", {**options, "departureOffsetHours": 12}).json()
+                self.assertEqual(morning["recommendedRouteId"], "route-2")
+                self.assertEqual(evening["recommendedRouteId"], "route-1")
+                self.assertTrue(any(point.get("rule") == "0.50–1.00 in/h rain"
+                                    for point in morning["routes"][0]["checkpoints"]))
+                self.assertTrue(all(point["risk"] == "low" for point in evening["routes"][0]["checkpoints"]))
+                self.assertEqual(morning["forecast"], evening["forecast"])
+
     def test_demo_rejects_unsupported_scenarios_and_departures(self):
         for query in ("scenario=unknown", "departureOffsetHours=1"):
             self.assertEqual(self.client.get("/api/demo?" + query).status_code, 400)
@@ -283,5 +351,6 @@ class EndpointTests(SimpleTestCase):
         self.assertEqual(response.status_code, 200)
         self.assertEqual(response.json()["mode"], "live")
         self.assertTrue(response.json()["warnings"])  # Only one provider route was feasible.
-        routes.assert_called_once_with(ORIGIN, DESTINATION)
+        self.assertEqual(routes.call_args.args, (ORIGIN, DESTINATION))
+        self.assertIs(forecast.call_args.kwargs["budget"], routes.call_args.kwargs["budget"])
         forecast.assert_called_once()

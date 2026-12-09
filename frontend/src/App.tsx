@@ -1,8 +1,10 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
 import type { FormEvent } from 'react'
-import { AlertCircle, ArrowRight, ArrowUpRight, CalendarDays, ChevronDown, FlaskConical, Info, LoaderCircle, Route as RouteIcon, Weight } from 'lucide-react'
+import { AlertCircle, ArrowRight, ArrowUpRight, CalendarDays, ChevronDown, Info, LoaderCircle, Route as RouteIcon, Weight } from 'lucide-react'
 import PlacePicker from './PlacePicker'
-import { formatTime, formatWeight, formatZone, localDeparture, request, toInstant } from './planner'
+import { planLiveTrip } from './live-plan'
+import type { LiveStage } from './live-plan'
+import { DEPARTURE_HORIZON_DAYS, departureInputBounds, departureLimits, formatTime, formatWeight, formatZone, localDeparture, PlannerError, request, SAMPLE_SCENARIOS, toInstant } from './planner'
 import { Checkpoints, Corridor, RouteComparison, TripDecision } from './TripReview'
 import type { Place, Plan, PlanRequest, Sample, Spacing } from './types'
 
@@ -14,24 +16,36 @@ type SampleOptions = Sample & { weightLb: number; spacingMi: Spacing }
 const initialSample: SampleOptions = { scenario: 'washington', departureOffsetHours: 0, weightLb: 42_000, spacingMi: 25 }
 
 type Selection = { routeId: string | null; checkpointId: string | null }
+type Pending = { kind: 'sample' } | { kind: 'live'; input: PlanRequest; stage: LiveStage } | null
+type Notice = { kind: 'error' | 'status'; message: string; retry?: PlanRequest }
 
-function SampleReplay({ options, pending, onChange }: {
+const LIVE_PROGRESS: Record<LiveStage, string> = {
+  starting: 'Starting live planning…',
+  routing: 'Finding truck routes…',
+  weather: 'Fetching hourly weather…',
+  ranking: 'Comparing route risk…',
+}
+const EDIT_TRIP_ERRORS = new Set(['invalid_place', 'same_place', 'trip_too_long', 'invalid_departure', 'invalid_weight', 'invalid_spacing', 'no_routes'])
+
+function SampleReplay({ options, pending, disabled, onChange }: {
   options: SampleOptions
   pending: boolean
+  disabled: boolean
   onChange: (next: SampleOptions) => void
 }) {
   return (
     <section className="panel sample-replay" aria-labelledby="sample-title" aria-busy={pending}>
       <div className="sample-copy">
-        <h2 id="sample-title">Sample replay</h2>
-        <p>Seattle to Spokane · Simulated weather on a fixed timeline</p>
+        <h2 id="sample-title">Sample trip settings</h2>
+        <p id="sample-scenario-help">Seattle to Spokane with simulated weather. {SAMPLE_SCENARIOS[options.scenario].hint}</p>
       </div>
-      <div className="sample-options">
+      <fieldset className="sample-options" disabled={disabled}>
+        <legend className="sr-only">Sample options</legend>
         <label className="sample-select">
-          <span>Sample scenario</span>
-          <select value={options.scenario} onChange={event => onChange({ ...options, scenario: event.target.value as Sample['scenario'] })}>
-            <option value="washington">Moving storm</option>
-            <option value="no-safe-route">No route eligible</option>
+          <span>Weather scenario</span>
+          <select aria-describedby="sample-scenario-help" value={options.scenario}
+            onChange={event => onChange({ ...options, scenario: event.target.value as Sample['scenario'] })}>
+            {Object.entries(SAMPLE_SCENARIOS).map(([id, scenario]) => <option key={id} value={id}>{scenario.label}</option>)}
           </select>
         </label>
         <fieldset className="sample-choice">
@@ -64,7 +78,7 @@ function SampleReplay({ options, pending, onChange }: {
             {spacings.map(spacing => <option key={spacing} value={spacing}>{spacing} mi</option>)}
           </select>
         </label>
-      </div>
+      </fieldset>
     </section>
   )
 }
@@ -94,8 +108,8 @@ export default function App() {
     spacing: 25,
   }))
   const [plan, setPlan] = useState<Plan | null>(null)
-  const [pending, setPending] = useState<'sample' | 'live' | null>('sample')
-  const [error, setError] = useState<string | null>(null)
+  const [pending, setPending] = useState<Pending>({ kind: 'sample' })
+  const [notice, setNotice] = useState<Notice | null>(null)
   const [selection, setSelection] = useState<Selection>({ routeId: null, checkpointId: null })
   const [sampleOpen, setSampleOpen] = useState(false)
   const [sampleOptions, setSampleOptions] = useState(initialSample)
@@ -105,7 +119,14 @@ export default function App() {
   const seededLiveForm = useRef(false)
   const lastSample = useRef(initialSample)
   const inFlight = useRef<AbortController | null>(null)
+  const compareButton = useRef<HTMLButtonElement>(null)
+  const cancelButton = useRef<HTMLButtonElement>(null)
+  const retryButton = useRef<HTMLButtonElement>(null)
+  const sampleControls = useRef<HTMLDivElement>(null)
   const selectedRoute = plan?.routes.find(route => route.id === selection.routeId)
+  const priorPlanLabel = plan && (plan.mode === 'demo' ? 'Showing the previous sample trip.' : 'Showing the previous live trip.')
+  const retry = notice?.retry
+  const departureBounds = draft.origin ? departureInputBounds(draft.origin.timezone) : undefined
   const hasWeather = plan?.mode === 'live' && (
     plan.routes.some(route => route.checkpoints.some(point => point.weather && Object.values(point.weather).some(value => value !== null)))
     || plan.forecast.frames.some(frame => frame.values.some(reading => reading?.some(value => value !== null)))
@@ -130,9 +151,9 @@ export default function App() {
     inFlight.current?.abort()
     const controller = new AbortController()
     inFlight.current = controller
-    setError(null)
+    setNotice(null)
     setSampleOptions(options)
-    setPending('sample')
+    setPending({ kind: 'sample' })
     try {
       const query = new URLSearchParams({
         scenario: options.scenario,
@@ -161,10 +182,13 @@ export default function App() {
     } catch (caught) {
       if (!controller.signal.aborted) {
         setSampleOptions(lastSample.current)
-        setError(message(caught))
+        setNotice({ kind: 'error', message: message(caught) })
       }
     } finally {
-      if (!controller.signal.aborted) setPending(null)
+      if (inFlight.current === controller) {
+        inFlight.current = null
+        setPending(null)
+      }
     }
   }, [showPlan])
 
@@ -172,6 +196,10 @@ export default function App() {
     void loadSample()
     return () => inFlight.current?.abort()
   }, [loadSample])
+
+  useEffect(() => {
+    if (sampleOpen) sampleControls.current?.scrollIntoView({ block: 'nearest' })
+  }, [sampleOpen])
 
   const selectRoute = useCallback((id: string) => {
     setSelection(current => current.routeId === id ? current : { routeId: id, checkpointId: null })
@@ -204,10 +232,11 @@ export default function App() {
       return
     }
     setSampleOpen(true)
-    if (plan?.mode !== 'demo' && pending !== 'sample') void loadSample(lastSample.current)
+    if (plan?.mode !== 'demo' && pending?.kind !== 'sample') void loadSample(lastSample.current)
   }
 
   function replay(options: SampleOptions) {
+    if (pending?.kind === 'live') return
     const keepSelection = plan?.mode === 'demo' && plan.sample?.scenario === options.scenario
       && plan.sample.departureOffsetHours === options.departureOffsetHours && plan.spacingMi === options.spacingMi
     void loadSample(options, keepSelection)
@@ -216,13 +245,69 @@ export default function App() {
   function edit(changes: Partial<Draft>) {
     setDraft(previous => ({ ...previous, ...changes }))
     setDirty(true)
+    setNotice(null)
   }
 
-  async function compare(event: FormEvent<HTMLFormElement>) {
+  function restorePlanningFocus() {
+    if (document.activeElement === cancelButton.current) {
+      window.requestAnimationFrame(() => (retryButton.current ?? compareButton.current)?.focus({ preventScroll: true }))
+    }
+  }
+
+  function cancelLive() {
+    if (pending?.kind !== 'live') return
+    restorePlanningFocus()
+    inFlight.current?.abort()
+    inFlight.current = null
+    setPending(null)
+    setNotice({ kind: 'status', message: 'Live planning canceled.', retry: pending.input })
+  }
+
+  async function startLive(input: PlanRequest) {
+    if (inFlight.current) return
+    const controller = new AbortController()
+    inFlight.current = controller
+    setNotice(null)
+    setPending({ kind: 'live', input, stage: 'starting' })
+    window.requestAnimationFrame(() => {
+      if (inFlight.current === controller) cancelButton.current?.focus({ preventScroll: true })
+    })
+    try {
+      const next = await planLiveTrip(input, controller.signal, stage => {
+        if (inFlight.current === controller) {
+          setPending({ kind: 'live', input, stage })
+        }
+      })
+      if (inFlight.current !== controller || controller.signal.aborted) return
+      setDirty(false)
+      setSampleOpen(false)
+      showPlan(next)
+      if (next.routes.some(route => route.summary.unknownMi > 0)) {
+        setNotice({ kind: 'status', message: 'Retry to check for updated forecast coverage.', retry: input })
+      }
+    } catch (caught) {
+      if (inFlight.current === controller && !controller.signal.aborted) {
+        const needsEdit = caught instanceof PlannerError && caught.code && EDIT_TRIP_ERRORS.has(caught.code)
+        setNotice({ kind: 'error', message: message(caught), retry: needsEdit ? undefined : input })
+      }
+    } finally {
+      if (inFlight.current === controller) {
+        restorePlanningFocus()
+        inFlight.current = null
+        setPending(null)
+      }
+    }
+  }
+
+  function compare(event: FormEvent<HTMLFormElement>) {
     event.preventDefault()
     if (pending) return
     if (!draft.origin || !draft.destination) {
-      setError('Choose an origin and destination from the place suggestions.')
+      setNotice({ kind: 'error', message: 'Choose an origin and destination from the U.S. place suggestions.' })
+      return
+    }
+    if (draft.origin.lat === draft.destination.lat && draft.origin.lon === draft.destination.lon) {
+      setNotice({ kind: 'error', message: 'Choose two different locations.' })
       return
     }
 
@@ -230,37 +315,22 @@ export default function App() {
     try {
       departure = toInstant(draft.departure, draft.origin.timezone)
     } catch {
-      setError('This departure time is ambiguous or invalid in the origin time zone. Choose another time.')
+      setNotice({ kind: 'error', message: 'This departure time is ambiguous or invalid in the origin time zone. Choose another time.' })
       return
     }
-    const input: PlanRequest = {
+    const departureTime = Date.parse(departure)
+    const { earliest, latest } = departureLimits()
+    if (departureTime < earliest || departureTime > latest) {
+      setNotice({ kind: 'error', message: `Choose a departure within the next ${DEPARTURE_HORIZON_DAYS} days.` })
+      return
+    }
+    void startLive({
       origin: draft.origin,
       destination: draft.destination,
       departure,
       weightLb: Number(draft.weight),
       spacingMi: draft.spacing,
-    }
-    const controller = new AbortController()
-    inFlight.current = controller
-    setError(null)
-    setPending('live')
-    try {
-      const next = await request<Plan>('/api/plan', {
-        method: 'POST',
-        signal: controller.signal,
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(input),
-      })
-      if (!controller.signal.aborted) {
-        setDirty(false)
-        setSampleOpen(false)
-        showPlan(next)
-      }
-    } catch (caught) {
-      if (!controller.signal.aborted) setError(message(caught))
-    } finally {
-      if (!controller.signal.aborted) setPending(null)
-    }
+    })
   }
 
   return (
@@ -273,22 +343,16 @@ export default function App() {
             <span className="brand-name">Passline</span>
             <span className="brand-description">Weather routing</span>
           </div>
-          <div className="header-actions">
-            <button className="sample-button" type="button" onClick={toggleSample} disabled={pending === 'live'}
-              aria-expanded={sampleOpen} aria-controls="sample-replay">
-              <FlaskConical size={16} aria-hidden="true" /> Explore sample <ChevronDown size={13} aria-hidden="true" />
-            </button>
-            {plan && <span className={`data-status ${plan.mode === 'demo' ? 'demo' : hasWeather ? 'live' : 'unavailable'}`}>
-              <i aria-hidden="true" /> {plan.mode === 'demo' ? 'Sample data' : hasWeather ? 'Live forecast' : 'Forecast unavailable'}
-            </span>}
-          </div>
+          {plan && <span className={`data-status ${plan.mode === 'demo' ? 'demo' : hasWeather ? 'live' : 'unavailable'}`}>
+            <i aria-hidden="true" /> {plan.mode === 'demo' ? 'Sample data' : hasWeather ? 'Live forecast' : 'Forecast unavailable'}
+          </span>}
         </div>
       </header>
 
       <main className="workspace">
         <div className="page-heading">
           <h1>Route planner</h1>
-          <p>Compare weather exposure before you hit the road.</p>
+          <p>Compare weather along truck routes. Search by U.S. city or ZIP code.</p>
         </div>
 
         <form id="trip-form" className="trip-form panel" onSubmit={compare}>
@@ -305,11 +369,14 @@ export default function App() {
               <label htmlFor="departure">Departure <span id="departure-zone" title={draft.origin?.timezone} aria-hidden="true">{formatZone(draft.origin?.timezone)}</span></label>
               <div className="input-wrap">
                 <CalendarDays size={16} aria-hidden="true" />
-                <input id="departure" type="datetime-local" aria-describedby="departure-zone" required value={draft.departure} onChange={event => {
-                  editedTime.current = true
-                  edit({ departure: event.target.value })
-                }} />
+                <input id="departure" type="datetime-local" aria-describedby="departure-zone departure-window" required
+                  min={departureBounds?.min} max={departureBounds?.max} value={draft.departure}
+                  onChange={event => {
+                    editedTime.current = true
+                    edit({ departure: event.target.value })
+                  }} />
               </div>
+              <span id="departure-window" className="sr-only">Choose a departure within the next {DEPARTURE_HORIZON_DAYS} days.</span>
             </div>
             <div className="trip-field weight-field">
               <label htmlFor="load">Load <span>(lb)</span></label>
@@ -325,32 +392,62 @@ export default function App() {
                 {spacings.map(spacing => (
                   <label key={spacing}>
                     <input type="radio" name="spacing" value={spacing} checked={draft.spacing === spacing}
-                      onChange={() => edit({ spacing })} /> {spacing} <span>mi</span>
+                      onChange={() => edit({ spacing })} />
+                    <span>{spacing} mi</span>
                   </label>
                 ))}
               </div>
             </fieldset>
-            <button className="compare-button" type="submit">
-              {pending === 'live' ? <LoaderCircle className="spin" size={18} aria-hidden="true" /> : <RouteIcon size={18} aria-hidden="true" />}
-              {pending === 'live' ? 'Comparing…' : 'Compare live routes'}
+            <button className="compare-button" type="submit" ref={compareButton}>
+              {pending?.kind === 'live' ? <LoaderCircle className="spin" size={18} aria-hidden="true" /> : <RouteIcon size={18} aria-hidden="true" />}
+              {pending?.kind === 'live' ? 'Comparing…' : 'Compare live routes'}
             </button>
           </fieldset>
         </form>
 
-        {error && <div className="notice notice-error" role="alert"><AlertCircle size={17} aria-hidden="true" /><span>{error}</span></div>}
+        {pending?.kind === 'live' && (
+          <div className="notice notice-info live-notice">
+            <div className="live-notice-message">
+              <LoaderCircle className="spin" size={17} aria-hidden="true" />
+              <div>
+                <p role="status">{LIVE_PROGRESS[pending.stage]}</p>
+                {priorPlanLabel && <p className="notice-context">{priorPlanLabel}</p>}
+              </div>
+            </div>
+            <button className="live-action" type="button" ref={cancelButton} onClick={cancelLive}>Cancel planning</button>
+          </div>
+        )}
+        {notice && (
+          <div className={`notice notice-${notice.kind === 'error' ? 'error' : 'info'} live-notice`}>
+            <div className="live-notice-message" role={notice.kind === 'error' ? 'alert' : 'status'}>
+              {notice.kind === 'error' ? <AlertCircle size={17} aria-hidden="true" /> : <Info size={17} aria-hidden="true" />}
+              <span>{notice.message}</span>
+            </div>
+            {retry && <button className="live-action" type="button" ref={retryButton} onClick={() => void startLive(retry)}>Retry same trip</button>}
+          </div>
+        )}
         {plan?.warnings.map(warning => <div className="notice notice-info" key={warning}><Info size={17} aria-hidden="true" /><span>{warning}</span></div>)}
-        <div className="results-context" aria-live="polite">
-          {pending === 'sample' ? <span><LoaderCircle size={15} className="spin" /> Loading sample trip…</span> :
-            pending === 'live' ? <span><LoaderCircle size={15} className="spin" /> Checking truck routes and hourly weather…</span> :
-              plan && <span>
-                {plan.mode === 'demo' ? 'Sample trip' : 'Live trip'}
-                {dirty && plan.mode === 'live' && ' · Live inputs changed'}
-                {' · Departure '}{formatTime(plan.departure, plan.origin.timezone)}
-                {' · '}{formatWeight(plan.weightLb)}{' · '}{plan.spacingMi} mi checkpoints
-              </span>}
-        </div>
-        <div id="sample-replay" hidden={!sampleOpen}>
-          <SampleReplay options={sampleOptions} pending={pending === 'sample'} onChange={replay} />
+        <div className="results-actions" ref={sampleControls}>
+          <div className="results-context">
+            <div aria-live="polite">
+              {pending?.kind === 'sample' ? <p className="results-loading"><LoaderCircle size={15} className="spin" aria-hidden="true" /> Loading sample trip…</p> :
+                plan && <p className="results-meta">
+                  <strong>{plan.mode === 'demo' ? 'Sample trip' : 'Live trip'}</strong>{' '}
+                  {dirty && plan.mode === 'live' && <><span>Live inputs changed</span>{' '}</>}
+                  <span>Departure {formatTime(plan.departure, plan.origin.timezone)}</span>{' '}
+                  <span>{formatWeight(plan.weightLb)}</span>{' '}
+                  <span>{plan.spacingMi} mi checkpoints</span>
+                </p>}
+            </div>
+            <button className="sample-button" type="button" onClick={toggleSample} disabled={pending?.kind === 'live'}
+              aria-expanded={sampleOpen} aria-controls="sample-replay">
+              {sampleOpen || plan?.mode === 'demo' || pending?.kind === 'sample' ? 'Sample trip options' : 'Show sample trip'}
+              <ChevronDown size={13} aria-hidden="true" />
+            </button>
+          </div>
+          <div id="sample-replay" hidden={!sampleOpen}>
+            <SampleReplay options={sampleOptions} pending={pending?.kind === 'sample'} disabled={pending?.kind === 'live'} onChange={replay} />
+          </div>
         </div>
         <TripDecision plan={plan} onInspect={inspectCheckpoint} />
         <div className="review-grid">

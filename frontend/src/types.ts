@@ -55,6 +55,13 @@ export type PlanRequest = {
   spacingMi: Spacing
 }
 
+export type RankingValues = {
+  severeMi: number
+  highMi: number
+  averageRisk: number
+  durationMinutes: number
+}
+
 export type ForecastLayer = 'wind' | 'rain' | 'snow'
 export type ForecastReading = [number | null, number | null, number | null] | null
 export type ForecastGrid = {
@@ -64,12 +71,13 @@ export type ForecastGrid = {
   active: number[]
 }
 export type ForecastFrame = { hour: number; time: string; values: ForecastReading[] }
-export type Sample = { scenario: 'washington' | 'no-safe-route'; departureOffsetHours: 0 | 12 }
+export type Sample = { scenario: 'washington' | 'no-safe-route' | 'mountain-snow' | 'passing-rain'; departureOffsetHours: 0 | 12 }
 
 export type Plan = PlanRequest & {
   mode: 'live' | 'demo'
   recommendedRouteId: string | null
   recommendationCriterion?: 'only' | 'severeMi' | 'highMi' | 'averageRisk' | 'duration' | 'tie' | null
+  ranking?: { eligibleRouteIds: string[]; comparedRouteId: string | null; values: Record<string, RankingValues> }
   routes: Route[]
   forecast: { start: string; grid: ForecastGrid; frames: ForecastFrame[] }
   sample?: Sample

@@ -8,6 +8,7 @@ from .providers import live_weather
 
 MILE_KEYS = ("lowMi", "moderateMi", "highMi", "severeMi", "noTravelMi", "unknownMi")
 RANK_KEYS = ("severeMi", "highMi", "averageRisk", "duration")
+RANK_VALUE_KEYS = ("severeMi", "highMi", "averageRisk", "durationMinutes")
 
 
 def risk_extents(checkpoints, total):
@@ -64,7 +65,7 @@ def analyse_route(road, samples, route_index, departure, weight, lookup, landmar
         round(miles_per_risk[3], 8),
         round(miles_per_risk[2], 8),
         round(average, 8) if average is not None else 5,
-        seconds,
+        round(seconds / 60, 8),
     )
     route = {
         "id": route_id,
@@ -88,9 +89,11 @@ def analyse_route(road, samples, route_index, departure, weight, lookup, landmar
     return route, rank if available else None
 
 
-def frames(points, start, lookup):
+def frames(points, start, lookup, *, budget=None):
     result = []
     for hour in range(49):
+        if budget:
+            budget.remaining()
         moment = start + timedelta(hours=hour)
         values = []
         for point in points:
@@ -105,7 +108,7 @@ def frames(points, start, lookup):
 
 
 def build_plan(roads, origin, destination, departure, weight, spacing, *,
-               mode, lookup=None, landmark=None, forecast_start=None):
+               mode, lookup=None, landmark=None, forecast_start=None, budget=None):
     forecast_start = forecast_start or departure
     samples = [road.checkpoints(spacing) for road in roads]
     grid = corridor(roads)
@@ -116,7 +119,10 @@ def build_plan(roads, origin, destination, departure, weight, spacing, *,
             [sample.point for series in samples for sample in series] + list(grid.points),
             min(departure, forecast_start),
             max(arrival, last_forecast) + timedelta(hours=1),
+            budget=budget,
         )
+    if budget:
+        budget.stage("ranking")
     if landmark is None:
         def landmark(_point, index, count):
             if index in (0, count - 1):
@@ -132,20 +138,22 @@ def build_plan(roads, origin, destination, departure, weight, spacing, *,
         if names[route["name"]] > 1:
             route["name"] += f" ({i})"
     ranked = sorted((rank, route["id"]) for route, rank in analysed if rank is not None)
-    recommendation_id, criterion = None, None
+    recommendation_id, compared_route_id, criterion = None, None, None
     if len(ranked) == 1:
         recommendation_id, criterion = ranked[0][1], "only"
     elif ranked:
-        (best, recommendation_id), (runner_up, _) = ranked[:2]
+        (best, recommendation_id), (runner_up, compared_route_id) = ranked[:2]
         criterion = next((label for label, a, b in zip(RANK_KEYS, best, runner_up) if a != b), "tie")
     warnings = []
     if len(routes) < 3:
         warnings.append(f"The routing provider found {len(routes)} distinct truck route{'s' if len(routes) > 1 else ''} "
                         "within the trip limits.")
-    heat_frames = frames(grid.points, forecast_start, lookup)
+    heat_frames = frames(grid.points, forecast_start, lookup, budget=budget)
     if ranked and any(checkpoint["risk"] == "unknown" for route in routes for checkpoint in route["checkpoints"]):
         warnings.append("Forecast gaps make affected routes ineligible for recommendation.")
-    if any(value is None or None in value for frame in heat_frames for value in frame["values"]):
+    if mode == "live" and all(cp["weather"] is None for route in routes for cp in route["checkpoints"]):
+        warnings.append("Weather is unavailable at the route checkpoints. Compare again to retry the forecast.")
+    elif any(value is None or None in value for frame in heat_frames for value in frame["values"]):
         warnings.append("The corridor heatmap has forecast gaps.")
     return {
         "mode": mode,
@@ -156,6 +164,11 @@ def build_plan(roads, origin, destination, departure, weight, spacing, *,
         "spacingMi": spacing,
         "recommendedRouteId": recommendation_id,
         "recommendationCriterion": criterion,
+        "ranking": {
+            "eligibleRouteIds": [route_id for _, route_id in ranked],
+            "comparedRouteId": compared_route_id,
+            "values": {route_id: dict(zip(RANK_VALUE_KEYS, rank)) for rank, route_id in ranked},
+        },
         "routes": routes,
         "forecast": {"start": iso(forecast_start), "grid": grid.json(), "frames": heat_frames},
         "warnings": warnings,

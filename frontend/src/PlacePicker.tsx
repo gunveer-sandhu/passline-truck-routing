@@ -17,8 +17,11 @@ export default function PlacePicker({ label, place, value, onChange }: Props) {
   const [active, setActive] = useState(-1)
   const [result, setResult] = useState<{ query: string; places: Place[]; error?: true }>()
   const query = value.trim()
-  const search = open && !place && query.length >= 2
-  const hits = search && result?.query === query ? result : undefined
+  const canSearch = !place && query.length >= 2
+  const search = open && canSearch
+  const matchingResult = canSearch && result?.query === query ? result : undefined
+  const hits = open ? matchingResult : undefined
+  const activePlace = hits?.places[active]
   const Icon = label === 'Origin' ? CircleDot : MapPin
 
   useEffect(() => {
@@ -38,27 +41,37 @@ export default function PlacePicker({ label, place, value, onChange }: Props) {
     }
   }, [query, search])
 
-  function choose(item: Place) {
-    onChange(item.label, item)
+  function close() {
     setOpen(false)
     setActive(-1)
   }
 
+  function choose(item: Place) {
+    onChange(item.label, item)
+    close()
+  }
+
   function onKeyDown(event: KeyboardEvent<HTMLInputElement>) {
-    const count = hits?.places.length ?? 0
     if (event.key === 'Escape' && open) {
       event.preventDefault()
-      setOpen(false)
+      close()
       return
     }
-    if (!count || !hits) return
-    if (event.key === 'ArrowDown' || event.key === 'ArrowUp') {
+    if (canSearch && (event.key === 'ArrowDown' || event.key === 'ArrowUp')) {
       event.preventDefault()
-      setActive(index => event.key === 'ArrowDown' ? (index + 1) % count : index <= 0 ? count - 1 : index - 1)
+      setOpen(true)
+      const count = matchingResult?.places.length ?? 0
+      const forward = event.key === 'ArrowDown'
+      if (count) setActive(index => {
+        if (index < 0 || index >= count) return forward ? 0 : count - 1
+        return (index + count + (forward ? 1 : -1)) % count
+      })
+      return
     }
-    if (event.key === 'Enter' && (active >= 0 || count === 1)) {
+    const selection = activePlace ?? (hits?.places.length === 1 ? hits.places[0] : undefined)
+    if (event.key === 'Enter' && selection) {
       event.preventDefault()
-      choose(hits.places[Math.max(0, active)])
+      choose(selection)
     }
   }
 
@@ -71,13 +84,14 @@ export default function PlacePicker({ label, place, value, onChange }: Props) {
         <input
           id={id}
           value={value}
-          placeholder="City or ZIP"
+          placeholder="U.S. city or ZIP"
+          maxLength={120}
           autoComplete="off"
           role="combobox"
           aria-autocomplete="list"
           aria-expanded={hasOptions}
           aria-controls={hasOptions ? `${id}-results` : undefined}
-          aria-activedescendant={hasOptions && active >= 0 ? `${id}-${active}` : undefined}
+          aria-activedescendant={activePlace ? `${id}-${active}` : undefined}
           required
           onChange={event => {
             setOpen(true)
@@ -85,7 +99,8 @@ export default function PlacePicker({ label, place, value, onChange }: Props) {
             onChange(event.target.value, null)
           }}
           onFocus={() => setOpen(true)}
-          onBlur={() => setOpen(false)}
+          onClick={() => setOpen(true)}
+          onBlur={close}
           onKeyDown={onKeyDown}
         />
       </div>
@@ -111,7 +126,7 @@ export default function PlacePicker({ label, place, value, onChange }: Props) {
             <p role="status">
               <Search size={15} aria-hidden="true" />
               {!hits ? 'Finding places…' : hits.error ? 'Place search unavailable. Edit the query to retry.' :
-                'No matches. Try a city or ZIP code.'}
+                'No matches. Try a U.S. city or ZIP code.'}
             </p>
           )}
         </div>

@@ -1,5 +1,12 @@
 import { Temporal } from '@js-temporal/polyfill'
-import type { Plan, Risk, Route } from './types'
+import type { ForecastLayer, Plan, Risk, Route, Sample } from './types'
+
+export const SAMPLE_SCENARIOS = {
+  washington: { label: 'Moving storm', layer: 'wind', hint: 'Change the departure or load to compare your options.' },
+  'mountain-snow': { label: 'Mountain snow', layer: 'snow', hint: 'Compare the snow exposure on the mountain passes.' },
+  'passing-rain': { label: 'Passing rain', layer: 'rain', hint: 'Compare the 8:00 AM and 8:00 PM departures as the rain clears.' },
+  'no-safe-route': { label: 'No recommended route', layer: 'wind', hint: 'Inspect how dangerous conditions and missing readings affect the decision.' },
+} as const satisfies Record<Sample['scenario'], { label: string; layer: ForecastLayer; hint: string }>
 
 export const RISK_LEVELS = ['low', 'moderate', 'high', 'severe', 'no_travel', 'unknown'] as const
 
@@ -17,6 +24,14 @@ export const formatMileMarker = (miles: number) => number.format(miles)
 export const formatMiles = (miles: number) => miles > 0 && miles < 0.05 ? '<0.1 mi' : `${formatMileMarker(miles)} mi`
 export const formatWeight = (pounds: number) => `${number.format(pounds)} lb`
 export const formatReading = (value: number | null | undefined) => value == null ? '—' : String(value)
+export const formatRankingNumber = new Intl.NumberFormat('en-US', { maximumFractionDigits: 8 }).format
+
+export const RANK_METRICS = [
+  { key: 'severeMi', criterion: 'severeMi', label: 'Severe miles', unit: 'mi' },
+  { key: 'highMi', criterion: 'highMi', label: 'High miles', unit: 'mi' },
+  { key: 'averageRisk', criterion: 'averageRisk', label: 'Weighted average risk', unit: '' },
+  { key: 'durationMinutes', criterion: 'duration', label: 'Drive time', unit: 'min' },
+] as const
 
 export function routeLetter(plan: Plan | null, route: Route) {
   const index = plan?.routes.findIndex(item => item.id === route.id) ?? -1
@@ -45,9 +60,24 @@ export function localDeparture(timezone: string | undefined) {
   return departureField(Temporal.Now.instant().add({ hours: 1 }).toString(), timezone)
 }
 
-export function departureField(instant: string, timezone: string | undefined) {
+function departureField(instant: string, timezone: string | undefined, roundingMode: 'ceil' | 'floor' = 'ceil') {
   return Temporal.Instant.from(instant).toZonedDateTimeISO(timezone || Temporal.Now.timeZoneId())
-    .toPlainDateTime().round({ smallestUnit: 'minute', roundingMode: 'ceil' }).toString({ smallestUnit: 'minute' })
+    .toPlainDateTime().round({ smallestUnit: 'minute', roundingMode }).toString({ smallestUnit: 'minute' })
+}
+
+export const DEPARTURE_HORIZON_DAYS = 10
+const MINUTE_MS = 60_000
+
+export function departureLimits(now = Date.now()) {
+  return { earliest: now - 10 * MINUTE_MS, latest: now + DEPARTURE_HORIZON_DAYS * 24 * 60 * MINUTE_MS }
+}
+
+export function departureInputBounds(timezone: string | undefined) {
+  const { earliest, latest } = departureLimits()
+  return {
+    min: departureField(new Date(earliest).toISOString(), timezone),
+    max: departureField(new Date(latest).toISOString(), timezone, 'floor'),
+  }
 }
 
 export function toInstant(departure: string, timezone: string | undefined) {
@@ -85,6 +115,21 @@ export function recommendationReason(plan: Plan, route: Route) {
     if (plan.routes.some(({ summary }) => summary.noTravelMi > 0)) return 'Only eligible route. Other options have forecast No Travel stretches or missing weather.'
     return 'Only eligible route with a complete forecast.'
   }
+  const contender = plan.routes.find(item => item.id === plan.ranking?.comparedRouteId)
+  const winnerRank = plan.ranking?.values[route.id]
+  const contenderRank = contender && plan.ranking?.values[contender.id]
+  if (contender && winnerRank && contenderRank) {
+    const metric = RANK_METRICS.find(item => item.criterion === plan.recommendationCriterion)
+    if (metric) {
+      const unit = metric.unit ? ` ${metric.unit}` : ''
+      const winner = formatRankingNumber(winnerRank[metric.key])
+      const next = formatRankingNumber(contenderRank[metric.key])
+      return `Wins on ${metric.label.toLowerCase()} with ${winner}${unit} vs. ${next}${unit} for ${contender.name}.`
+    }
+    if (plan.recommendationCriterion === 'tie') {
+      return `All four metrics tie with ${contender.name}. Provider order decides.`
+    }
+  }
   switch (plan.recommendationCriterion) {
     case 'severeMi': return 'Fewest Severe miles among eligible routes.'
     case 'highMi': return 'Fewest High-risk miles among eligible routes tied on Severe miles.'
@@ -95,14 +140,21 @@ export function recommendationReason(plan: Plan, route: Route) {
   }
 }
 
+export class PlannerError extends Error {
+  constructor(message: string, readonly code?: string) {
+    super(message)
+  }
+}
+
 export async function request<T>(path: string, options: RequestInit = {}): Promise<T> {
   const response = await fetch(path, { ...options, headers: { Accept: 'application/json', ...options.headers } })
-  let data: T & { error?: { message?: string } }
+  let data: T & { error?: { message?: string; code?: string } }
   try {
     data = await response.json()
   } catch {
+    options.signal?.throwIfAborted()
     throw new Error('The planner service is temporarily unavailable. Please try again.')
   }
-  if (!response.ok) throw new Error(data.error?.message ?? 'The planner could not complete this request.')
+  if (!response.ok) throw new PlannerError(data.error?.message ?? 'The planner could not complete this request.', data.error?.code)
   return data
 }

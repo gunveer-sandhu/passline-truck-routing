@@ -14,7 +14,6 @@ ORIGIN = {"id": "5809844", "label": "Seattle, WA", "lat": 47.60621, "lon": -122.
 DESTINATION = {"id": "5811696", "label": "Spokane, WA", "lat": 47.65878, "lon": -117.42605,
                "timezone": "America/Los_Angeles"}
 FORECAST_EPOCH = datetime(2026, 1, 22, 8, tzinfo=ZoneInfo(ORIGIN["timezone"])).astimezone(timezone.utc)
-SCENARIOS = ("washington", "no-safe-route")
 DEPARTURE_OFFSETS = (0, 12)
 LANDMARKS = {
     "Snoqualmie Pass": (-121.413, 47.424),
@@ -80,9 +79,34 @@ def blocked_weather(point, hours):
     return Weather(17 + 3 * sin(hours / 8), .02, .03)
 
 
+def mountain_snow(point, hours):
+    distance = geodesic(point, LANDMARKS["Snoqualmie Pass"]) / (12 * MI_TO_M)
+    intensity = exp(-.5 * (distance ** 2 + (hours / 22) ** 2))
+    return Weather(wind=16, rain=.025, snow=.03 + 3.58 * intensity)
+
+
+def passing_rain(point, hours):
+    lon, lat = point
+    center_lon, center_lat = LANDMARKS["Moses Lake"]
+    # The rain peaks west of Moses Lake three hours into the replay.
+    east_west = (lon - (center_lon - .18)) / .44
+    north_south = (lat - center_lat) / .095
+    elapsed = (hours - 3) / 2.2
+    intensity = exp(-.5 * (east_west ** 2 + north_south ** 2 + elapsed ** 2))
+    return Weather(wind=16, rain=.025 + .85 * intensity, snow=.03)
+
+
+SCENARIOS = {
+    "washington": simulated_weather,
+    "no-safe-route": blocked_weather,
+    "mountain-snow": mountain_snow,
+    "passing-rain": passing_rain,
+}
+
+
 def build_demo(weight, spacing, departure_offset_hours=0, scenario="washington"):
     departure = FORECAST_EPOCH + timedelta(hours=departure_offset_hours)
-    weather_at = blocked_weather if scenario == "no-safe-route" else simulated_weather
+    weather_at = SCENARIOS[scenario]
 
     def lookup(point, eta):
         return weather_at(point, (eta - FORECAST_EPOCH).total_seconds() / 3600)

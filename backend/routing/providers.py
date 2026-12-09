@@ -6,6 +6,7 @@ import re
 from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
+from http.client import HTTPException
 from math import floor
 from threading import Lock
 from time import monotonic, sleep
@@ -26,6 +27,7 @@ USER_AGENT = "Passline/1.1 (truck route assessment)"
 VALHALLA_REQUEST = Lock()
 VALHALLA_LAST_STARTED = 0.0
 WEATHER_FIELDS = ("wind_speed_10m", "rain", "showers", "snowfall")
+MAX_RESPONSE_BYTES = 16 * 1024 * 1024
 US_REGIONS = dict(
     entry.split("=", 1) for entry in (
         "AL=Alabama|AK=Alaska|AZ=Arizona|AR=Arkansas|CA=California|CO=Colorado|CT=Connecticut|"
@@ -47,7 +49,9 @@ class ProviderError(Exception):
         super().__init__(f"Upstream HTTP {status}" if status else "Upstream did not return valid data")
 
 
-def fetch(url, params, ttl, *, valhalla=False):
+def fetch(url, params, ttl, *, valhalla=False, timeout=5, budget=None):
+    if budget:
+        budget.remaining()
     endpoint = url + "?" + urlencode(params)
     key = "provider:" + hashlib.sha256(endpoint.encode()).hexdigest()
     cached = cache.get(key)
@@ -59,14 +63,35 @@ def fetch(url, params, ttl, *, valhalla=False):
         # The shared FOSSGIS endpoint is intended for low-volume use.
         global VALHALLA_LAST_STARTED
         with VALHALLA_REQUEST:
-            sleep(max(0, 1.0 - monotonic() + VALHALLA_LAST_STARTED))
+            wait = max(0, 1.0 - monotonic() + VALHALLA_LAST_STARTED)
+            if budget:
+                budget.wait(wait)
+            else:
+                sleep(wait)
             VALHALLA_LAST_STARTED = monotonic()
+    if budget:
+        timeout = min(timeout, budget.remaining())
+    deadline = monotonic() + timeout
     try:
-        with urlopen(Request(endpoint, headers=headers), timeout=12) as response:
-            payload = json.load(response)
+        with urlopen(Request(endpoint, headers=headers), timeout=timeout) as response:
+            body = bytearray()
+            while True:
+                if budget:
+                    budget.remaining()
+                if monotonic() >= deadline:
+                    raise ProviderError()
+                chunk = response.read1(64 * 1024)
+                if not chunk:
+                    break
+                body.extend(chunk)
+                if len(body) > MAX_RESPONSE_BYTES:
+                    raise ProviderError()
+            if monotonic() >= deadline:
+                raise ProviderError()
+            payload = json.loads(body)
     except HTTPError as exc:
         raise ProviderError(exc.code) from exc
-    except (URLError, TimeoutError, ValueError, OSError) as exc:
+    except (URLError, TimeoutError, ValueError, OSError, HTTPException) as exc:
         raise ProviderError() from exc
     if not isinstance(payload, (dict, list)) or isinstance(payload, dict) and payload.get("error"):
         raise ProviderError()
@@ -77,13 +102,12 @@ def fetch(url, params, ttl, *, valhalla=False):
 def search_places(query):
     city, separator, suffix = query.partition(",")
     region = suffix.split(",", 1)[0].strip()
-    if not separator and re.search(r" [A-Z]{2}$", query):
+    if not separator and re.search(r"\s[A-Z]{2}$", query, re.IGNORECASE):
         city, region = query.rsplit(maxsplit=1)
     state_code = US_REGION_CODES.get(region.casefold(), region.upper())
     state_name = US_REGIONS.get(state_code)
-    params = {"name": city.strip() if state_name else query, "count": 60 if state_name else 12, "language": "en"}
-    if state_name:
-        params["countryCode"] = "US"
+    params = {"name": city.strip() if state_name else query, "count": 60 if state_name else 12,
+              "language": "en", "countryCode": "US"}
     try:
         results = fetch(GEOCODING_URL, params, 86_400)
         places = []
@@ -91,12 +115,10 @@ def search_places(query):
             if not (item.get("feature_code", "").startswith("PPL") or item.get("postcodes")):
                 continue
             admin = item.get("admin1", "")
-            country = item.get("country_code", "")
-            if state_name and (country != "US" or admin.casefold() != state_name.casefold()):
+            if item.get("country_code") != "US" or state_name and admin.casefold() != state_name.casefold():
                 continue
-            region_code = US_REGION_CODES.get(admin.casefold()) if country == "US" else None
-            context = [region_code] if region_code else [admin, country]
-            label = ", ".join(dict.fromkeys(name for name in [item["name"], *context] if name))
+            region = US_REGION_CODES.get(admin.casefold(), admin or "US")
+            label = ", ".join(dict.fromkeys([item["name"], region]))
             places.append({
                 "id": str(item["id"]),
                 "label": label,
@@ -113,26 +135,31 @@ def search_places(query):
 
 
 def provider_road(payload):
+    distance, duration = payload["distance"], payload["duration"]
+    if not all(finite_number(value) and value > 0 for value in (distance, duration)):
+        raise ValueError("Invalid route length or duration")
     steps = [step for leg in payload["legs"] for step in leg["steps"]]
     refs = Counter()
     for step in steps:
+        if not all(finite_number(value) and value >= 0 for value in (step["distance"], step["duration"])):
+            raise ValueError("Invalid maneuver length or duration")
         for value in step.get("ref", "").split(";"):
             # Remove travel direction to keep I-90 East and I-90 West grouped.
             ref = re.sub(r"\s+(North|South|East|West)$", "", value.strip())
             if ref:
                 normalized = re.sub(r"^(I|US|SR)\s+(\d)", r"\1-\2", ref)
                 refs[normalized] += step["distance"]
-    primary = [ref for ref, length in refs.most_common(2) if length >= .09 * payload["distance"]]
+    primary = [ref for ref, length in refs.most_common(2) if length >= .09 * distance]
     name = " / ".join(primary)
     return Road.from_steps(
         name,
         [(step["geometry"]["coordinates"], step["distance"], step["duration"]) for step in steps],
-        payload["distance"],
-        payload["duration"],
+        distance,
+        duration,
     )
 
 
-def valhalla_routes(origin, destination, options):
+def valhalla_routes(origin, destination, options, *, budget=None):
     request = {
         "locations": [{"lat": p["lat"], "lon": p["lon"]} for p in (origin, destination)],
         "costing": "truck",
@@ -142,9 +169,14 @@ def valhalla_routes(origin, destination, options):
         "shape_format": "geojson",
         "directions_type": "maneuvers",
     }
-    data = fetch(ROUTING_URL, {"json": json.dumps(request, separators=(",", ":"))}, 21_600, valhalla=True)
+    data = fetch(ROUTING_URL, {"json": json.dumps(request, separators=(",", ":"))}, 21_600,
+                 valhalla=True, timeout=4 if options else 7, budget=budget)
+    if not isinstance(data, dict):
+        raise ProviderError()
     if data.get("code") == "NoRoute":
         return []
+    if not isinstance(data.get("routes"), list):
+        raise ProviderError()
     roads = []
     for payload in data.get("routes", []):
         try:
@@ -154,9 +186,9 @@ def valhalla_routes(origin, destination, options):
     return roads
 
 
-def truck_routes(origin, destination):
+def truck_routes(origin, destination, *, budget=None):
     try:
-        direct = valhalla_routes(origin, destination, {})
+        direct = valhalla_routes(origin, destination, {}, budget=budget)
     except (ProviderError, AttributeError) as exc:
         status = getattr(exc, "status", None)
         if status == 400:
@@ -172,6 +204,8 @@ def truck_routes(origin, destination):
 
     def add_distinct(candidates):
         for road in sorted(candidates, key=lambda candidate: candidate.seconds[-1]):
+            if budget:
+                budget.remaining()
             if len(routes) == 3:
                 break
             if road.miles[-1] > MAX_ROUTE_MI or road.seconds[-1] > fastest * 1.6:
@@ -181,10 +215,10 @@ def truck_routes(origin, destination):
 
     add_distinct(direct)
     for options in ({"shortest": True}, {"use_highways": .2}):
-        if len(routes) >= 3:
+        if len(routes) >= 3 or budget and budget.remaining() < 6:
             break
         try:
-            add_distinct(valhalla_routes(origin, destination, options))
+            add_distinct(valhalla_routes(origin, destination, options, budget=budget))
         except (ProviderError, AttributeError):
             break  # Preserve verified routes if the provider rejects a fallback strategy.
     return routes
@@ -232,7 +266,7 @@ class HourlyWeather:
         return Weather(wind, rain, snow) if any(value is not None for value in (wind, rain, snow)) else None
 
 
-def fetch_weather_batch(points, start_day, end_day):
+def fetch_weather_batch(points, start_day, end_day, *, budget=None):
     params = {
         "latitude": ",".join(f"{point[1]:.3f}" for point in points),
         "longitude": ",".join(f"{point[0]:.3f}" for point in points),
@@ -243,8 +277,11 @@ def fetch_weather_batch(points, start_day, end_day):
         "start_date": start_day,
         "end_date": end_day,
     }
+    timeout = min(5, budget.remaining() - 1) if budget else 5
+    if timeout <= 0:
+        return {}
     try:
-        payload = fetch(WEATHER_URL, params, 900)
+        payload = fetch(WEATHER_URL, params, 900, timeout=timeout, budget=budget)
     except ProviderError as exc:
         logger.info("Hourly weather batch unavailable (%s)", exc)
         return {}
@@ -270,13 +307,13 @@ def fetch_weather_batch(points, start_day, end_day):
     return data
 
 
-def live_weather(points_all, start, end):
+def live_weather(points_all, start, end, *, budget=None):
     points = list(dict.fromkeys(weather_key(point) for point in points_all))
     batches = [points[i:i + 36] for i in range(0, len(points), 36)]
     start_day, end_day = start.date().isoformat(), end.date().isoformat()
     hourly = {}
     with ThreadPoolExecutor(max_workers=4) as workers:
-        for batch in workers.map(lambda batch: fetch_weather_batch(batch, start_day, end_day), batches):
+        for batch in workers.map(lambda batch: fetch_weather_batch(batch, start_day, end_day, budget=budget), batches):
             hourly.update(batch)
 
     def lookup(point, moment):

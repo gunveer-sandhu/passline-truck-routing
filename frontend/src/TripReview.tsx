@@ -1,29 +1,34 @@
 import { lazy, Suspense, useEffect, useId, useRef, useState } from 'react'
 import type { CSSProperties } from 'react'
-import { AlertTriangle, ArrowRight, Check, ChevronRight, Clock, CloudRainWind, Info, Layers3, Map, MapPin, Pause, Play, X } from 'lucide-react'
-import { FORECAST_LAYERS, FORECAST_PALETTE } from './forecast'
-import { exposureMiles, formatDuration, formatMileMarker, formatMiles, formatReading, formatTime, formatWeight, nearestForecastFrame, recommendationReason, RISK_LABELS, RISK_LEVELS, routeLetter } from './planner'
+import { AlertTriangle, ArrowRight, Check, ChevronRight, Clock, CloudRain, CloudRainWind, Info, Layers3, Map, MapPin, Pause, Play, Snowflake, Wind, X } from 'lucide-react'
+import { FORECAST_LAYERS } from './forecast'
+import { exposureMiles, formatDuration, formatMileMarker, formatMiles, formatRankingNumber, formatReading, formatTime, formatWeight, nearestForecastFrame, recommendationReason, RANK_METRICS, RISK_LABELS, RISK_LEVELS, routeLetter, SAMPLE_SCENARIOS } from './planner'
 import type { ForecastLayer, Plan, Risk, Route } from './types'
 
 const RouteMap = lazy(() => import('./RouteMap'))
+const forecastIcons = { wind: Wind, rain: CloudRain, snow: Snowflake }
 
 function RiskDot({ risk }: { risk: Risk }) {
   return <span className={`risk-dot risk-${risk}`} aria-hidden="true" />
 }
 
-function comparisonRisk(route: Route, other: Route): Risk | null {
+function comparisonRisk(plan: Plan, route: Route, other: Route): Risk | null {
   if (other.summary.noTravelMi > 0) return 'no_travel'
   if (other.summary.unknownMi > 0) return 'unknown'
-  const severe = Math.round(other.summary.severeMi * 1e8) - Math.round(route.summary.severeMi * 1e8)
+  const chosen = plan.ranking?.values[route.id] ?? route.summary
+  const alternative = plan.ranking?.values[other.id] ?? other.summary
+  const severe = Math.round(alternative.severeMi * 1e8) - Math.round(chosen.severeMi * 1e8)
   if (severe > 0) return 'severe'
-  if (severe === 0 && Math.round(other.summary.highMi * 1e8) > Math.round(route.summary.highMi * 1e8)) return 'high'
+  if (severe === 0 && Math.round(alternative.highMi * 1e8) > Math.round(chosen.highMi * 1e8)) return 'high'
   return null
 }
 
 function rankedComparator(plan: Plan, route: Route) {
+  const contender = plan.routes.find(item => item.id === plan.ranking?.comparedRouteId)
+  if (contender) return contender
   return plan.routes.find(other => {
     if (other.id === route.id) return false
-    const risk = comparisonRisk(route, other)
+    const risk = comparisonRisk(plan, route, other)
     switch (plan.recommendationCriterion) {
       case 'only': return risk === 'no_travel' || risk === 'unknown'
       case 'severeMi': return risk === 'severe'
@@ -37,8 +42,9 @@ export function TripDecision({ plan, onInspect }: { plan: Plan | null; onInspect
   if (!plan?.routes.length) return null
   const fastest = plan.routes.reduce((best, route) => route.durationMinutes < best.durationMinutes ? route : best)
   const recommended = plan.routes.find(route => route.id === plan.recommendedRouteId)
-  const comparator = recommended?.id === fastest.id ? rankedComparator(plan, recommended) : fastest
-  const risk = recommended && comparator ? comparisonRisk(recommended, comparator) :
+  const fastestExcluded = fastest.summary.noTravelMi > 0 || fastest.summary.unknownMi > 0
+  const comparator = recommended && !fastestExcluded ? rankedComparator(plan, recommended) : fastest
+  const risk = recommended && comparator ? comparisonRisk(plan, recommended, comparator) :
     !recommended && comparator?.summary.noTravelMi ? 'no_travel' : !recommended ? 'unknown' : null
   const point = comparator?.checkpoints.find(item => item.risk === risk)
   let reason = 'Every option has forecast No Travel conditions, unknown checkpoint risk, or both.'
@@ -46,13 +52,11 @@ export function TripDecision({ plan, onInspect }: { plan: Plan | null; onInspect
     const delay = Math.round(recommended.durationMinutes - fastest.durationMinutes)
     const detail = recommendationReason(plan, recommended)
     reason = delay > 0 ? `${detail} Adds ${delay} min vs. ${fastest.name}.` : detail
-    if (comparator && risk) {
-      const against = delay > 0 ? `Adds ${delay} min vs. ${comparator.name}` : `Compared with ${comparator.name}, this route`
+    if (comparator && (risk === 'no_travel' || risk === 'unknown')) {
+      const against = delay > 0 ? `Adds ${delay} min vs. ${fastest.name}` : `Compared with ${comparator.name}, this route`
       const connect = delay > 0 ? ' and' : ''
       if (risk === 'no_travel') reason = `${against}${connect} avoids ${formatMiles(comparator.summary.noTravelMi)} of forecast No Travel.`
       if (risk === 'unknown') reason = `${against}${connect} has complete weather across the route.`
-      if (risk === 'severe') reason = `${against}${connect} has ${formatMiles(comparator.summary.severeMi - recommended.summary.severeMi)} less Severe exposure.`
-      if (risk === 'high') reason = `${against}${connect} has ${formatMiles(comparator.summary.highMi - recommended.summary.highMi)} less High exposure with equal Severe miles.`
     }
   }
   return (
@@ -96,6 +100,9 @@ export function Corridor({
   if (forecastPlan !== plan) {
     setForecastPlan(plan)
     setPlaying(false)
+    if (plan?.sample && plan.sample.scenario !== forecastPlan?.sample?.scenario) {
+      setForecastLayer(SAMPLE_SCENARIOS[plan.sample.scenario].layer)
+    }
     const sameSampleHour = plan?.mode === 'demo' && forecastPlan?.mode === 'demo'
       && plan.sample?.scenario === forecastPlan.sample?.scenario
       && plan.departure === forecastPlan.departure && plan.forecast.start === forecastPlan.forecast.start
@@ -114,6 +121,8 @@ export function Corridor({
       setEtaHint(forecastTarget.eta)
     }
   }
+  const corridor = useRef<HTMLElement>(null)
+  const timeline = useRef<HTMLDivElement>(null)
   const range = useRef<HTMLInputElement>(null)
   const guideId = useId()
   const forecastId = useId()
@@ -128,8 +137,14 @@ export function Corridor({
 
   useEffect(() => {
     if (!forecastTarget || targetFrame < 0) return
+    const panel = corridor.current
+    const viewportHeight = window.visualViewport?.height ?? window.innerHeight
+    if (panel && panel.offsetHeight + 24 <= viewportHeight) {
+      panel.scrollIntoView({ block: 'nearest', behavior: 'instant' })
+    } else {
+      timeline.current?.scrollIntoView({ block: 'end', behavior: 'instant' })
+    }
     range.current?.focus({ preventScroll: true })
-    range.current?.scrollIntoView({ block: 'nearest' })
   }, [forecastTarget, targetFrame])
 
   useEffect(() => {
@@ -144,7 +159,7 @@ export function Corridor({
   }
 
   return (
-    <section className="panel corridor-panel" aria-labelledby="corridor-title">
+    <section className="panel corridor-panel" aria-labelledby="corridor-title" ref={corridor}>
       <div className="panel-heading corridor-heading">
         <h2 id="corridor-title">Trip corridor</h2>
         <div className="corridor-actions">
@@ -160,11 +175,11 @@ export function Corridor({
             </div>
             <dl>
               <div><dt>Route lines</dt><dd>Letters match route cards. Each segment shows risk at the truck’s estimated arrival.</dd></div>
-              <div><dt>Weather field</dt><dd>The map shows one hour for the selected weather layer. Hatching marks a forecast gap.</dd></div>
+              <div><dt>Weather field</dt><dd>The map shows one forecast hour. Wind contours connect equal speeds. Hatching marks a forecast gap.</dd></div>
             </dl>
           </div>
-          <button className="overlay-toggle" type="button" aria-pressed={showHeatmap} onClick={toggleHeatmap} disabled={!hasForecast}>
-            <Layers3 size={16} aria-hidden="true" /> <span>Weather overlay</span>
+          <button className="overlay-toggle" type="button" aria-label="Weather overlay" aria-pressed={showHeatmap} onClick={toggleHeatmap} disabled={!hasForecast}>
+            <Layers3 size={16} aria-hidden="true" /> <span>Weather<span className="overlay-label-detail"> overlay</span></span>
             <span className="toggle-track" aria-hidden="true"><span /></span>
           </button>
         </div>
@@ -189,10 +204,16 @@ export function Corridor({
           </div>
         )}
       </div>
-      <div className="forecast">
+      <div className="forecast" ref={timeline}>
         <div className="forecast-heading">
           <label htmlFor={forecastId}>Corridor forecast</label>
-          {frame && <span className="forecast-time"><Clock size={14} aria-hidden="true" /> Map at {formatTime(frame.time, plan?.origin.timezone, true)}</span>}
+          {frame && (
+            <span className="forecast-time">
+              <Clock size={14} aria-hidden="true" />
+              <time dateTime={frame.time}>Map at {formatTime(frame.time, plan?.origin.timezone, true)}</time>
+              <span className="forecast-hour" aria-hidden="true">+{frame.hour}h</span>
+            </span>
+          )}
         </div>
         <div className="forecast-controls">
           <button
@@ -233,19 +254,22 @@ export function Corridor({
         <div className="forecast-layer-row">
           <fieldset className="forecast-layers" disabled={!hasForecast || !showHeatmap}>
             <legend className="sr-only">Weather variable</legend>
-            {(['wind', 'rain', 'snow'] as const).map(item => (
-              <label key={item} className="forecast-layer">
-                <input type="radio" name="forecast-layer" className="sr-only" checked={forecastLayer === item}
-                  onChange={() => setForecastLayer(item)} />
-                <span>{FORECAST_LAYERS[item].label}</span>
-              </label>
-            ))}
+            {(['wind', 'rain', 'snow'] as const).map(item => {
+              const Icon = forecastIcons[item]
+              return (
+                <label key={item} className={`forecast-layer forecast-layer-${item}`}>
+                  <input type="radio" name="forecast-layer" className="sr-only" checked={forecastLayer === item}
+                    onChange={() => setForecastLayer(item)} />
+                  <span><Icon size={14} aria-hidden="true" />{FORECAST_LAYERS[item].label}</span>
+                </label>
+              )
+            })}
           </fieldset>
           {hasForecast && showHeatmap && (
             <div className="forecast-scale" role="img" aria-label={`${layer.label} scale, ${layer.stops[0]} to ${scaleTop} and above ${layer.unit}`}>
               <span>{layer.unit}</span>
               <div className="forecast-scale-ramp" aria-hidden="true">
-                <i style={{ backgroundImage: `linear-gradient(90deg,${layer.stops.map((stop, index) => `${FORECAST_PALETTE[index]} ${stop / scaleTop * 100}%`).join(',')})` }} />
+                <i style={{ backgroundImage: `linear-gradient(90deg,${layer.stops.map((stop, index) => `${layer.palette[index]} ${stop / scaleTop * 100}%`).join(',')})` }} />
                 {layer.stops.map(stop => <b key={stop} style={{ left: `${stop / scaleTop * 100}%` }}>{stop}{stop === scaleTop && '+'}</b>)}
               </div>
             </div>
@@ -272,6 +296,61 @@ type ComparisonProps = {
   onSelectRoute: (id: string) => void
 }
 
+function exclusionDetails(route: Route) {
+  const conditions = []
+  if (route.summary.noTravelMi > 0) conditions.push(`${formatMiles(route.summary.noTravelMi)} of forecast No Travel`)
+  if (route.summary.unknownMi > 0) conditions.push(`${formatMiles(route.summary.unknownMi)} with unknown risk`)
+  return conditions.join(' and ')
+}
+
+function RankingDetails({ plan, recommended }: { plan: Plan; recommended?: Route }) {
+  const contender = plan.routes.find(route => route.id === plan.ranking?.comparedRouteId)
+  const best = recommended && plan.ranking?.values[recommended.id]
+  const second = contender && plan.ranking?.values[contender.id]
+  const excluded = plan.routes.filter(route => route.summary.noTravelMi > 0 || route.summary.unknownMi > 0)
+  return (
+    <details className="ranking-details" key={`${recommended?.id}-${contender?.id}`}>
+      <summary>Ranking details <ChevronRight size={16} aria-hidden="true" /></summary>
+      {best && second && recommended && contender ? (
+        <>
+          <table>
+            <caption className="sr-only">Ranking tie-breakers for the top two eligible routes</caption>
+            <thead>
+              <tr>
+                <th scope="col">Metric</th>
+                <th scope="col">{recommended.name}</th>
+                <th scope="col">{contender.name}</th>
+              </tr>
+            </thead>
+            <tbody>
+              {RANK_METRICS.map(metric => {
+                const decisive = metric.criterion === plan.recommendationCriterion
+                const unit = metric.unit ? ` ${metric.unit}` : ''
+                return (
+                  <tr key={metric.key} className={decisive ? 'ranking-decides' : undefined}>
+                    <th scope="row">
+                      {metric.label}
+                      {decisive && <span className="ranking-tag">Decides</span>}
+                    </th>
+                    <td>{formatRankingNumber(best[metric.key])}{unit}</td>
+                    <td>{formatRankingNumber(second[metric.key])}{unit}</td>
+                  </tr>
+                )
+              })}
+            </tbody>
+          </table>
+          <p>Lower values win in this order. Average risk uses a 0–4 severity scale. A complete tie uses provider route order.</p>
+        </>
+      ) : <p>{recommended ? recommendationReason(plan, recommended) : 'Every route is ineligible for recommendation.'}</p>}
+      {excluded.length > 0 && (
+        <ul aria-label="Excluded routes">
+          {excluded.map(route => <li key={route.id}><strong>{route.name}</strong> · {exclusionDetails(route)}</li>)}
+        </ul>
+      )}
+    </details>
+  )
+}
+
 export function RouteComparison({ plan, selectedRoute, onSelectRoute }: ComparisonProps) {
   const recommended = plan?.routes.find(route => route.id === plan.recommendedRouteId)
   const routes = plan?.routes ?? []
@@ -291,9 +370,7 @@ export function RouteComparison({ plan, selectedRoute, onSelectRoute }: Comparis
             const maximum = route.summary.maxRisk
             const values = exposureMiles(route)
             const description = isRecommended && plan ? recommendationReason(plan, route) :
-              route.summary.noTravelMi > 0 ? `${formatMiles(route.summary.noTravelMi)} of forecast No Travel` :
-                route.summary.unknownMi > 0 ? `${formatMiles(route.summary.unknownMi)} with unknown risk` :
-                  `${RISK_LABELS[maximum]} maximum risk`
+              exclusionDetails(route) || `${RISK_LABELS[maximum]} maximum risk`
             return (
               <button
                 type="button"
@@ -302,7 +379,7 @@ export function RouteComparison({ plan, selectedRoute, onSelectRoute }: Comparis
                 aria-pressed={route.id === selectedRoute?.id}
                 onClick={() => onSelectRoute(route.id)}
               >
-                {isRecommended && <span className="recommended-label"><Check size={13} strokeWidth={2.9} /> Recommended</span>}
+                {isRecommended && <span className="recommended-label"><Check size={14} strokeWidth={2.6} aria-hidden="true" /> Recommended</span>}
                 <span className="route-card-heading">
                   <strong><span className="route-letter" aria-label={`Route ${routeLetter(plan, route)}`}>{routeLetter(plan, route)}</span> {route.name}</strong>
                   <span className="route-trip"><b>{formatDuration(route.durationMinutes)}</b><span aria-hidden="true" />{formatMiles(route.distanceMi)}</span>
@@ -322,6 +399,7 @@ export function RouteComparison({ plan, selectedRoute, onSelectRoute }: Comparis
           <p className="exposure-scale">Shared exposure scale <span>0–{formatMiles(maxDistance)}</span></p>
         </div>
       ) : <p className="panel-empty">Your route options will appear here.</p>}
+      {plan && routes.length > 0 && <RankingDetails plan={plan} recommended={recommended} />}
     </section>
   )
 }
@@ -348,8 +426,9 @@ export function Checkpoints({ plan, route, selectedCheckpointId, onSelectCheckpo
     if (!container || !row) return
     const visible = container.getBoundingClientRect()
     const target = row.getBoundingClientRect()
-    if (target.top < visible.top + 25 || target.bottom > visible.bottom) {
-      container.scrollTop += target.top - visible.top - 40
+    const headerHeight = container.querySelector('thead')?.getBoundingClientRect().height ?? 0
+    if (target.top < visible.top + headerHeight || target.bottom > visible.bottom) {
+      container.scrollTop += target.top - visible.top - headerHeight - 4
     }
   }, [active?.id])
 

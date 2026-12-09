@@ -454,7 +454,7 @@ export default function RouteMap({
         map.addSource(FORECAST_SOURCE, { type: 'canvas', canvas: texture.canvas, coordinates: texture.coordinates, animate: false });
         map.addLayer({
           id: FORECAST_RASTER, type: 'raster', source: FORECAST_SOURCE,
-          paint: { 'raster-fade-duration': 0, 'raster-resampling': 'nearest' },
+          paint: { 'raster-fade-duration': 0 },
         }, map.getStyle().layers.find((layer) => layer.type === 'symbol')?.id ?? 'route-other-hit');
         return;
       }
